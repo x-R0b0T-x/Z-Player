@@ -2,7 +2,7 @@
   <img src="assets/zplayer-logo-512.png" alt="Z-Player Logo" width="190" />
   <h1>Z-Player</h1>
   <p><strong>Free, Ultra-Light &amp; Portable 60 / 90 / 120 FPS GPU Media Player for Windows 11 / 10</strong></p>
-  <p><em>Real-time AI frame interpolation (RIFE v4.6 &amp; adaptive MEMC), zero black bars, YouTube/web playback, and auto-updating x64 modules in a single ~10.7 MB executable.</em></p>
+  <p><em>Real-time AI frame interpolation (RIFE v4.6 &amp; adaptive MEMC), zero black bars, YouTube/web playback, and auto-updating x64 modules in a single executable.</em></p>
 
   <p>
     <a href="https://github.com/x-R0b0T-x/Z-Player/releases/latest"><img alt="Download Z-Player v1.0 Portable ZIP" src="https://img.shields.io/badge/DOWNLOAD_v1.0-PORTABLE_WINDOWS_x64-38BDF8?style=for-the-badge&logo=windows&logoColor=06080C&labelColor=0D111A"></a>
