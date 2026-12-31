@@ -1,0 +1,20 @@
+# Build outputs & local binaries
+*.exe
+*.obj
+*.pdb
+*.lib
+*.dll
+*.zip
+*.bin
+*.ini
+*.log
+*.tmp
+
+# External SDKs & generated staging folders
+ffmpeg_sdk/
+build/
+dist/
+out/
+.vs/
+__pycache__/
+*.pyc
