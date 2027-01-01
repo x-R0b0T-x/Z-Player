@@ -25,5 +25,5 @@ cl /nologo /O2 /GL /Gy /Gw /GF /DNDEBUG /std:c++20 /EHsc /MT /W4 /utf-8 ^
     /link /SUBSYSTEM:WINDOWS /LTCG /OPT:REF /OPT:ICF=5 /INCREMENTAL:NO /DEBUG:NONE ^
     d3d11.lib dxgi.lib d2d1.lib dwrite.lib dwmapi.lib mfplat.lib mfreadwrite.lib mfuuid.lib ^
     ole32.lib comdlg32.lib shell32.lib user32.lib gdi32.lib avrt.lib winmm.lib windowscodecs.lib ^
-    advapi32.lib winhttp.lib
+    advapi32.lib winhttp.lib bcrypt.lib
 exit /b %ERRORLEVEL%

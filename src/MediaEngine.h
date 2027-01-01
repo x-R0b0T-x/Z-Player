@@ -76,6 +76,7 @@ public:
     void SetVolume(float vol01);
     void SetMuted(bool muted);
     void SetSpeed(float speed);
+    void SetEqualizer(bool enabled, const float bandsDb[10]);
 
     double GetPlaybackTimeSec();
     double GetDurationSec() const { return m_durationSec; }
@@ -143,6 +144,10 @@ private:
     std::atomic<float> m_volume{ 0.8f };
     std::atomic<bool>  m_muted{ false };
     std::atomic<float> m_speed{ 1.0f };
+    std::atomic<bool>  m_eqEnabled{ false };
+    std::atomic<uint32_t> m_eqVersion{ 0 };
+    std::mutex m_eqMutex;
+    float m_eqGainsDb[10] = {};
 
     std::wstring m_path;
     bool m_useFfmpeg = false;

@@ -69,6 +69,7 @@ void Load(ZPlayerSettings& s) {
     s.loop = GetPrivateProfileIntW(L"ZPlayer", L"Loop", 1, p.c_str()) != 0;
     s.onTop = GetPrivateProfileIntW(L"ZPlayer", L"OnTop", 0, p.c_str()) != 0;
     s.startFullscreen = GetPrivateProfileIntW(L"ZPlayer", L"StartFullscreen", 0, p.c_str()) != 0;
+    s.closeAction = std::clamp((int)GetPrivateProfileIntW(L"ZPlayer", L"CloseAction", 0, p.c_str()), 0, 2);
     s.subtitlesEnabled = GetPrivateProfileIntW(L"ZPlayer", L"SubtitlesEnabled", 1, p.c_str()) != 0;
     s.subtitleSize = std::clamp((int)GetPrivateProfileIntW(L"ZPlayer", L"SubtitleSize", 26, p.c_str()), 18, 42);
     WCHAR langBuf[16] = {};
@@ -76,6 +77,17 @@ void Load(ZPlayerSettings& s) {
         s.language = (_wcsicmp(langBuf, L"fr") == 0) ? L"fr" : L"en";
     } else {
         s.language = L"en";
+    }
+    s.eqEnabled = GetPrivateProfileIntW(L"ZPlayer", L"EqEnabled", 0, p.c_str()) != 0;
+    s.eqPreset = std::clamp((int)GetPrivateProfileIntW(L"ZPlayer", L"EqPreset", 0, p.c_str()), -1, 4);
+    for (int i = 0; i < 10; ++i) {
+        WCHAR k[24], vBuf[32] = {};
+        swprintf_s(k, L"EqBand%d", i);
+        if (GetPrivateProfileStringW(L"ZPlayer", k, L"0.0", vBuf, (DWORD)std::size(vBuf), p.c_str()) > 0) {
+            s.eqBands[i] = std::clamp((float)_wtof(vBuf), -12.0f, 12.0f);
+        } else {
+            s.eqBands[i] = 0.0f;
+        }
     }
 
     s.recents.clear();
@@ -124,9 +136,17 @@ void Save(const ZPlayerSettings& s) {
     writeInt(L"ZPlayer", L"Loop", s.loop ? 1 : 0);
     writeInt(L"ZPlayer", L"OnTop", s.onTop ? 1 : 0);
     writeInt(L"ZPlayer", L"StartFullscreen", s.startFullscreen ? 1 : 0);
+    writeInt(L"ZPlayer", L"CloseAction", s.closeAction);
     writeInt(L"ZPlayer", L"SubtitlesEnabled", s.subtitlesEnabled ? 1 : 0);
     writeInt(L"ZPlayer", L"SubtitleSize", s.subtitleSize);
     writeStr(L"ZPlayer", L"Language", s.language.c_str());
+    writeInt(L"ZPlayer", L"EqEnabled", s.eqEnabled ? 1 : 0);
+    writeInt(L"ZPlayer", L"EqPreset", s.eqPreset);
+    for (int i = 0; i < 10; ++i) {
+        WCHAR k[24];
+        swprintf_s(k, L"EqBand%d", i);
+        writeFlt(L"ZPlayer", k, (double)s.eqBands[i]);
+    }
 
     for (int i = 0; i < kMaxRecents; ++i) {
         WCHAR key[32]; swprintf_s(key, L"Recent%d", i);

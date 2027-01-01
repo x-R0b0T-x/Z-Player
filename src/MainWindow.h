@@ -58,6 +58,16 @@ private:
     void StartOpenWebUrl(const std::wstring& url);
     void StartDownloadWebUrl(const std::wstring& url, const std::wstring& suggestedTitle);
     void StartModuleDownload(int which); // 1 = ffmpeg, 2 = yt-dlp
+    void TriggerModuleUpdateCheck();
+    void RestartApplication();
+    void AddTrayIcon();
+    void RemoveTrayIcon();
+    void MinimizeToTray();
+    void RestoreFromTray();
+    void ShowTrayContextMenu();
+    void HandleCloseRequest();
+    void ApplyEqPreset(int presetIdx);
+    void SetEqBandFromY(int bandIdx, float mouseY);
     void ShowOpenFileDialog();
     void ShowOpenUrlDialog();
     void ShowOpenSubtitleDialog();
@@ -65,6 +75,9 @@ private:
     void ToggleFullscreen();
     void ToggleCompactMode(bool forModal = false);
     void FitWindowToVideo(bool preferCurrentWidth = true);
+    RECT GetCurrentWorkArea() const;
+    void GetMinTrackSizeDip(float& outMinW, float& outMinH) const;
+    void EnsureAudioWindowSize();
     void ToggleOnTop();
     void TakeSnapshot();
     void ShowOsd(const std::wstring& text);
@@ -92,11 +105,14 @@ private:
     void DrawSubtitleOverlay(ID2D1DeviceContext* dc, float w, float h);
     void DrawTransportBar(ID2D1DeviceContext* dc, float w, float h, float alpha);
     void DrawFpsPopover(ID2D1DeviceContext* dc, float w, float h);
+    void DrawEqPopover(ID2D1DeviceContext* dc, float w, float h);
     void DrawSubAudioPopover(ID2D1DeviceContext* dc, float w, float h);
     void DrawPlaylistDrawer(ID2D1DeviceContext* dc, float w, float h);
     void DrawFavoritesDrawer(ID2D1DeviceContext* dc, float w, float h);
     void DrawSettingsModal(ID2D1DeviceContext* dc, float w, float h);
     void DrawAboutModal(ID2D1DeviceContext* dc, float w, float h);
+    void DrawRestartModal(ID2D1DeviceContext* dc, float w, float h);
+    void DrawClosePromptModal(ID2D1DeviceContext* dc, float w, float h);
     void DrawUrlModal(ID2D1DeviceContext* dc, float w, float h);
     void DrawContextMenu(ID2D1DeviceContext* dc, float w, float h);
     void DrawTooltip(ID2D1DeviceContext* dc, float w, float h);
@@ -105,6 +121,10 @@ private:
     void DrawOsdAndHud(ID2D1DeviceContext* dc, float w, float h);
     void FillRoundRect(ID2D1DeviceContext* dc, const D2D1_RECT_F& r, float rad, D2D1_COLOR_F col);
     void StrokeRoundRect(ID2D1DeviceContext* dc, const D2D1_RECT_F& r, float rad, D2D1_COLOR_F col, float stroke = 1.0f);
+    void DrawButtonGlow(ID2D1DeviceContext* dc, const D2D1_RECT_F& r, float rad, float intensity, float alpha = 1.0f);
+    void DrawCircleGlow(ID2D1DeviceContext* dc, float cx, float cy, float radius, float intensity, float alpha = 1.0f);
+    float GetHoverGlow(int id) const;
+    void UpdateHoverGlows(double now);
     void DrawTextStr(ID2D1DeviceContext* dc, const std::wstring& s, IDWriteTextFormat* fmt, const D2D1_RECT_F& r, D2D1_COLOR_F col,
         DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT valign = DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
@@ -115,7 +135,7 @@ private:
         HIT_WIN_MIN, HIT_WIN_MAX, HIT_WIN_CLOSE,
         HIT_OPEN_BTN, HIT_FAV_BTN, HIT_SETTINGS_BTN, HIT_FPS_PILL, HIT_ABOUT_BTN,
         HIT_ABOUT_CLOSE,
-        HIT_ABOUT_TAB_INFO, HIT_ABOUT_TAB_KEYS, HIT_ABOUT_TAB_LIC,
+        HIT_ABOUT_TAB_INFO, HIT_ABOUT_TAB_KEYS, HIT_ABOUT_TAB_CHANGELOG, HIT_ABOUT_TAB_LIC,
         HIT_ABOUT_LINK_RIFE, HIT_ABOUT_LINK_FFMPEG, HIT_ABOUT_LINK_YTDLP,
         HIT_HOME_DROP,
         HIT_HOME_RECENT_BASE = 100,
@@ -124,13 +144,16 @@ private:
         HIT_BAR_PREV, HIT_BAR_PLAY, HIT_BAR_NEXT,
         HIT_BAR_BACK5, HIT_BAR_FWD5,
         HIT_BAR_MUTE, HIT_BAR_VOL,
-        HIT_BAR_FPS, HIT_BAR_SUB, HIT_BAR_SPEED, HIT_BAR_PLAYLIST, HIT_BAR_COMPACT, HIT_BAR_FS,
+        HIT_BAR_FPS, HIT_BAR_EQ, HIT_BAR_SUB, HIT_BAR_SPEED, HIT_BAR_PLAYLIST, HIT_BAR_COMPACT, HIT_BAR_FS,
         HIT_BAR_DOWNLOAD,
         HIT_COMPACT_EXIT, HIT_COMPACT_CLOSE,
         HIT_OPEN_FILE, HIT_OPEN_URL, HIT_OPEN_CLEAR_HIST, HIT_SCROLL_OPEN, HIT_SCROLL_SUBPOP,
         HIT_POP_PREF_AUTO = 300,
         HIT_POP_PREF_RIFE, HIT_POP_PREF_MEMC, HIT_POP_PREF_OFF,
         HIT_POP_TGT_60, HIT_POP_TGT_90, HIT_POP_TGT_120, HIT_POP_TGT_AUTO,
+        HIT_EQ_TOGGLE = 315, HIT_EQ_RESET,
+        HIT_EQ_PRESET_BASE = 320, // 320..324
+        HIT_EQ_BAND_BASE = 328,   // 328..337
         HIT_SUB_TOGGLE = 340, HIT_SUB_LOAD, HIT_SUB_DM, HIT_SUB_D0, HIT_SUB_DP,
         HIT_SUB_TRACK_OFF = 350,
         HIT_SUB_TRACK_BASE = 351,
@@ -141,6 +164,10 @@ private:
         HIT_FAV_ITEM_BASE = 720,
         HIT_FAV_DEL_BASE = 820,
         HIT_SET_CLOSE = 900,
+        HIT_SET_DRAG, HIT_ABOUT_DRAG,
+        HIT_RESTART_NOW, HIT_RESTART_LATER,
+        HIT_CLOSE_TRAY, HIT_CLOSE_EXIT, HIT_CLOSE_CANCEL,
+        HIT_SET_CLOSE_ACTION,
         HIT_SET_TAB_GEN, HIT_SET_TAB_FLUID, HIT_SET_TAB_SUB,
         HIT_SET_ASSOC_VID, HIT_SET_ASSOC_AUD, HIT_SET_ASSOC_ALL, HIT_SET_ASSOC_NONE, HIT_SET_ASSOC_WIN,
         HIT_SET_TOG_LOOP, HIT_SET_TOG_ONTOP, HIT_SET_TOG_STARTFS,
@@ -188,6 +215,11 @@ private:
     static constexpr UINT WM_ZP_YTDLP_DL_UPDATE = WM_APP + 11;
     static constexpr UINT WM_ZP_MOD_UPDATE = WM_APP + 12;
     static constexpr UINT WM_ZP_BG_UPDATE_DONE = WM_APP + 13;
+    static constexpr UINT WM_ZP_TRAY_ICON = WM_APP + 14;
+    UINT m_taskbarCreatedMsg = 0;
+    bool m_trayIconAdded = false;
+    bool m_inTray = false;
+    bool m_showClosePrompt = false;
     std::wstring m_currentWebUrl;
     std::wstring m_currentWebTitle;
     std::atomic<uint64_t> m_ytGen{ 0 };
@@ -197,6 +229,21 @@ private:
     std::atomic<int> m_ffModProgress{ -1 };
     std::atomic<bool> m_ytModDownloading{ false };
     std::atomic<int> m_ytModProgress{ -1 };
+    std::atomic<bool> m_modCheckRunning{ false };
+    bool m_showRestartPrompt = false;
+    std::wstring m_restartPromptMsg;
+    bool m_showEqPopover = false;
+    int m_eqDragBand = -1;
+    D2D1_RECT_F m_eqBandTracks[10] = {};
+    float m_settingsOffX = 0.0f;
+    float m_settingsOffY = 0.0f;
+    float m_aboutOffX = 0.0f;
+    float m_aboutOffY = 0.0f;
+    int m_modalDragTarget = 0; // 1 = settings, 2 = about
+    POINT m_modalDragStartCur = {};
+    float m_modalDragStartOffX = 0.0f;
+    float m_modalDragStartOffY = 0.0f;
+    RECT m_modalDragStartWin = {};
     bool m_showUrlModal = false;
     std::wstring m_urlInput;
     bool m_showContextMenu = false;
@@ -260,6 +307,9 @@ private:
     bool m_hoverTimeline = false;
     float m_hoverSeekRatio = 0.0f;
     int m_hoverHit = HIT_NONE;
+    std::vector<std::pair<int, float>> m_hoverGlows;
+    double m_lastGlowTickSec = 0.0;
+    bool m_mouseTracking = false;
 
     // OSD toast
     std::wstring m_osdText;

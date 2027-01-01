@@ -54,7 +54,7 @@ namespace {
         uc.lpszUrlPath = path;  uc.dwUrlPathLength = (DWORD)std::size(path);
         if (!WinHttpCrackUrl(url.c_str(), (DWORD)url.size(), 0, &uc)) return result;
 
-        HINTERNET hSess = WinHttpOpen(L"ZPlayer/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        HINTERNET hSess = WinHttpOpen(L"ZPlayer/1.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         if (!hSess) return result;
         WinHttpSetTimeouts(hSess, 3500, 3500, 4000, 4000);
 

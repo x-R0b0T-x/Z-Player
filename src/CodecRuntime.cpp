@@ -452,8 +452,99 @@ bool CodecRuntime::EnsureLoaded() {
     return true;
 }
 
-bool CodecRuntime::DownloadAndInstall(std::function<void(int pct)> onProgress, std::wstring& outError) {
+bool CodecRuntime::CheckUpdateAvailable(std::wstring* outRemoteStamp) {
+    if (outRemoteStamp) outRemoteStamp->clear();
+    if (!IsInstalled()) {
+        m_updateAvailable.store(false);
+        return false;
+    }
+    if (HasPendingUpdate()) {
+        m_updateAvailable.store(true);
+        return true;
+    }
+    std::string remoteStamp;
+    FILETIME remoteMod = {};
+    bool hasRemoteMod = false;
+    if (!ProbeRemoteFfmpegHeaders(remoteStamp, remoteMod, hasRemoteMod) || remoteStamp.empty()) {
+        return m_updateAvailable.load();
+    }
+    if (outRemoteStamp) *outRemoteStamp = std::wstring(remoteStamp.begin(), remoteStamp.end());
+
+    std::wstring dstDir = ResolveFfmpegDir();
+    std::string localStamp = ReadTextFileUtf8(StampPath(dstDir));
+    if (!localStamp.empty()) {
+        bool upd = (localStamp != remoteStamp);
+        m_updateAvailable.store(upd);
+        return upd;
+    }
+    if (hasRemoteMod) {
+        WIN32_FILE_ATTRIBUTE_DATA fad = {};
+        std::wstring probeDll = dstDir + L"\\avcodec-62.dll";
+        if (GetFileAttributesExW(probeDll.c_str(), GetFileExInfoStandard, &fad)) {
+            ULARGE_INTEGER loc = {}, rem = {};
+            loc.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+            loc.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+            rem.LowPart = remoteMod.dwLowDateTime;
+            rem.HighPart = remoteMod.dwHighDateTime;
+            constexpr ULONGLONG kSlack = 60ULL * 10000000ULL;
+            if (loc.QuadPart + kSlack >= rem.QuadPart) {
+                WriteTextFileUtf8(StampPath(dstDir), remoteStamp);
+                m_updateAvailable.store(false);
+                return false;
+            }
+            m_updateAvailable.store(true);
+            return true;
+        }
+    }
+    m_updateAvailable.store(false);
+    return false;
+}
+
+bool CodecRuntime::DownloadAndInstall(std::function<void(int pct)> onProgress, std::wstring& outError, UpdateStatus* outStatus) {
     outError.clear();
+    if (outStatus) *outStatus = UpdateStatus::Failed;
+
+    std::string remoteStamp;
+    FILETIME remoteMod = {};
+    bool hasRemoteMod = false;
+    bool probedRemote = ProbeRemoteFfmpegHeaders(remoteStamp, remoteMod, hasRemoteMod) && !remoteStamp.empty();
+
+    std::wstring dstDir = ResolveFfmpegDir();
+    std::wstring pdir = ResolvePendingDir();
+    if (IsInstalled() && probedRemote) {
+        std::string localStamp = ReadTextFileUtf8(StampPath(dstDir));
+        std::string pendingStamp = ReadTextFileUtf8(StampPath(pdir));
+        bool upToDate = (!localStamp.empty() && localStamp == remoteStamp);
+        if (!upToDate && localStamp.empty() && hasRemoteMod) {
+            WIN32_FILE_ATTRIBUTE_DATA fad = {};
+            std::wstring probeDll = dstDir + L"\\avcodec-62.dll";
+            if (GetFileAttributesExW(probeDll.c_str(), GetFileExInfoStandard, &fad)) {
+                ULARGE_INTEGER loc = {}, rem = {};
+                loc.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+                loc.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+                rem.LowPart = remoteMod.dwLowDateTime;
+                rem.HighPart = remoteMod.dwHighDateTime;
+                constexpr ULONGLONG kSlack = 60ULL * 10000000ULL;
+                if (loc.QuadPart + kSlack >= rem.QuadPart) {
+                    WriteTextFileUtf8(StampPath(dstDir), remoteStamp);
+                    upToDate = true;
+                }
+            }
+        }
+        if (upToDate) {
+            m_updateAvailable.store(false);
+            if (outStatus) *outStatus = UpdateStatus::UpToDate;
+            if (onProgress) onProgress(100);
+            return true;
+        }
+        if (!pendingStamp.empty() && pendingStamp == remoteStamp && HasPendingUpdate()) {
+            m_updateAvailable.store(false);
+            if (outStatus) *outStatus = UpdateStatus::StagedForRestart;
+            if (onProgress) onProgress(100);
+            return true;
+        }
+    }
+
     WCHAR tempBase[MAX_PATH] = {};
     GetTempPathW(MAX_PATH, tempBase);
     std::wstring zipPath = std::wstring(tempBase) + L"zp_ff81_dl.zip";
@@ -478,7 +569,7 @@ bool CodecRuntime::DownloadAndInstall(std::function<void(int pct)> onProgress, s
     if (!dlOk || !FileExistsNonEmpty(zipPath)) {
         DeleteFileW(zipPath.c_str());
         DeleteDirRecursive(extDir);
-        outError = L"Échec du téléchargement de FFmpeg x64.";
+        outError = L"Echec du telechargement de FFmpeg x64.";
         return false;
     }
 
@@ -488,17 +579,52 @@ bool CodecRuntime::DownloadAndInstall(std::function<void(int pct)> onProgress, s
     if (!extOk) {
         DeleteFileW(zipPath.c_str());
         DeleteDirRecursive(extDir);
-        outError = L"Échec de l'extraction de FFmpeg x64.";
+        outError = L"Echec de l'extraction de FFmpeg x64.";
         return false;
     }
 
     if (onProgress) onProgress(92);
-    std::wstring dstDir = ResolveFfmpegDir();
     CreateDirectoryW(dstDir.c_str(), nullptr);
 
+    // If FFmpeg DLLs are already loaded in memory, never FreeLibrary mid-session: stage safely for restart!
+    bool alreadyLoaded = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        UnloadDllsLocked();
+        alreadyLoaded = m_loaded;
+    }
+
+    if (alreadyLoaded) {
+        DeleteDirRecursive(pdir);
+        CreateDirectoryW(pdir.c_str(), nullptr);
+        for (size_t i = 0; i < std::size(kDllNames); ++i) {
+            std::wstring srcDll = FindFileRecursive(extDir, kDllNames[i]);
+            if (srcDll.empty() || !FileStartsWithMZ(srcDll)) {
+                DeleteDirRecursive(pdir);
+                DeleteFileW(zipPath.c_str());
+                DeleteDirRecursive(extDir);
+                outError = std::wstring(L"Bibliotheque manquante : ") + kDllNames[i];
+                return false;
+            }
+            std::wstring dp = pdir + L"\\" + kDllNames[i];
+            std::wstring tp = dp + L".tmp";
+            if (!CopyFileW(srcDll.c_str(), tp.c_str(), FALSE) ||
+                !MoveFileExW(tp.c_str(), dp.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                DeleteFileW(tp.c_str());
+                DeleteDirRecursive(pdir);
+                DeleteFileW(zipPath.c_str());
+                DeleteDirRecursive(extDir);
+                outError = std::wstring(L"Impossible de preparer : ") + kDllNames[i];
+                return false;
+            }
+            if (onProgress) onProgress(92 + (int)((i + 1) * 6 / std::size(kDllNames)));
+        }
+        DeleteFileW(zipPath.c_str());
+        DeleteDirRecursive(extDir);
+        if (probedRemote) WriteTextFileUtf8(StampPath(pdir), remoteStamp);
+        m_updateAvailable.store(false);
+        if (outStatus) *outStatus = UpdateStatus::StagedForRestart;
+        if (onProgress) onProgress(100);
+        return true;
     }
 
     for (size_t i = 0; i < std::size(kDllNames); ++i) {
@@ -506,7 +632,7 @@ bool CodecRuntime::DownloadAndInstall(std::function<void(int pct)> onProgress, s
         if (srcDll.empty()) {
             DeleteFileW(zipPath.c_str());
             DeleteDirRecursive(extDir);
-            outError = std::wstring(L"Bibliothèque manquante : ") + kDllNames[i];
+            outError = std::wstring(L"Bibliotheque manquante : ") + kDllNames[i];
             return false;
         }
         std::wstring dstDll = dstDir + L"\\" + kDllNames[i];
@@ -525,22 +651,21 @@ bool CodecRuntime::DownloadAndInstall(std::function<void(int pct)> onProgress, s
     DeleteFileW(zipPath.c_str());
     DeleteDirRecursive(extDir);
 
-    std::string remoteStamp;
-    FILETIME remoteMod = {};
-    bool hasRemoteMod = false;
-    if (ProbeRemoteFfmpegHeaders(remoteStamp, remoteMod, hasRemoteMod) && !remoteStamp.empty()) {
+    if (probedRemote) {
         WriteTextFileUtf8(StampPath(dstDir), remoteStamp);
     }
-    DeleteDirRecursive(ResolvePendingDir());
+    DeleteDirRecursive(pdir);
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_attempted = false;
     }
     if (!EnsureLoaded()) {
-        outError = L"FFmpeg téléchargé mais impossible de charger les DLL.";
+        outError = L"FFmpeg telecharge mais impossible de charger les DLL.";
         return false;
     }
+    m_updateAvailable.store(false);
+    if (outStatus) *outStatus = UpdateStatus::UpdatedLive;
     if (onProgress) onProgress(100);
     return true;
 }
@@ -634,6 +759,7 @@ CodecRuntime::UpdateStatus CodecRuntime::CheckAndUpdateInBackground(std::wstring
         return UpdateStatus::Failed;
     }
     WriteTextFileUtf8(StampPath(pdir), remoteStamp);
+    m_updateAvailable.store(true);
     return UpdateStatus::StagedForRestart;
 }
 

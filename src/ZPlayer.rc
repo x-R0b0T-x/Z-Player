@@ -5,8 +5,8 @@
 201 RCDATA "rife_v46_fp16_lzma.bin"
 
 1 VERSIONINFO
-FILEVERSION 1,0,0,0
-PRODUCTVERSION 1,0,0,0
+FILEVERSION 1,1,0,0
+PRODUCTVERSION 1,1,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -19,11 +19,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "Z-Player"
             VALUE "FileDescription",  "Z-Player - Lecteur Multimedia 60/90/120 FPS (RIFE / MEMC)"
-            VALUE "FileVersion",      "1.0.0.0"
+            VALUE "FileVersion",      "1.1.0.0"
             VALUE "InternalName",     "Z-Player"
             VALUE "OriginalFilename", "Z-Player.exe"
             VALUE "ProductName",      "Z-Player"
-            VALUE "ProductVersion",   "1.0.0.0"
+            VALUE "ProductVersion",   "1.1.0.0"
             VALUE "LegalCopyright",   "Z-Player (inclut RIFE v4.6 MIT)"
         END
     END

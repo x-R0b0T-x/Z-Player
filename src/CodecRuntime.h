@@ -29,14 +29,16 @@ class CodecRuntime {
 public:
     static CodecRuntime& Instance();
 
-    enum class UpdateStatus { NotInstalled, UpToDate, StagedForRestart, Failed };
+    enum class UpdateStatus { NotInstalled, UpToDate, UpdatedLive, StagedForRestart, Failed };
 
     bool IsInstalled() const;
     bool EnsureLoaded();
     bool IsLoaded() const { return m_loaded; }
-    bool DownloadAndInstall(std::function<void(int pct)> onProgress, std::wstring& outError);
+    bool DownloadAndInstall(std::function<void(int pct)> onProgress, std::wstring& outError, UpdateStatus* outStatus = nullptr);
     bool Uninstall(std::wstring& outError);
     bool HasPendingUpdate() const;
+    bool HasUpdateAvailable() const { return m_updateAvailable.load(); }
+    bool CheckUpdateAvailable(std::wstring* outRemoteStamp = nullptr);
     UpdateStatus CheckAndUpdateInBackground(std::wstring& outStamp, bool forceCheck = false);
     const std::wstring& GetCodecDir() const { return m_codecDir; }
     std::wstring GetVersionSummary() const;
@@ -126,6 +128,7 @@ private:
 
     std::mutex m_mutex;
     std::atomic<bool> m_bgBusy{ false };
+    std::atomic<bool> m_updateAvailable{ false };
     bool m_attempted = false;
     bool m_loaded = false;
     std::wstring m_codecDir;

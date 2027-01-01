@@ -21,9 +21,13 @@ struct ZPlayerSettings {
     bool loop = true;            // matches user preference (Loop=1)
     bool onTop = false;
     bool startFullscreen = false;
+    int closeAction = 0;         // 0 = ask on first close, 1 = minimize to tray, 2 = exit
     bool subtitlesEnabled = true;
     int subtitleSize = 26;       // 20 (small), 26 (medium), 32 (large)
     std::wstring language = L"en"; // "en" (default) or "fr"
+    bool eqEnabled = false;
+    float eqBands[10] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }; // -12..+12 dB (31..16k Hz)
+    int eqPreset = 0;            // 0=Flat, 1=Bass, 2=Vocal, 3=Rock, 4=Electro, -1=Custom
     std::vector<std::wstring> recents;
 
     // Portable silent calibration hardware profile

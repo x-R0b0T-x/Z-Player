@@ -28,9 +28,16 @@ public:
 
     enum class UpdateStatus { NotInstalled, UpToDate, UpdatedLive, StagedForRestart, Failed };
 
-    bool DownloadAndInstall(std::function<void(int pct)> onProgress, std::wstring& outError);
+    bool DownloadAndInstall(std::function<void(int pct)> onProgress, std::wstring& outError, UpdateStatus* outStatus = nullptr);
     bool Uninstall(std::wstring& outError);
+    bool HasUpdateAvailable() const { return m_updateAvailable.load(); }
+    bool CheckUpdateAvailable(std::wstring* outRemoteTag = nullptr);
     UpdateStatus CheckAndUpdateInBackground(std::wstring& outVersion, bool forceCheck = false);
+
+    // Exposes cryptographic verification helpers for integrity checks and self-tests.
+    static bool ComputeFileSha256(const std::wstring& path, std::string& outHexLower);
+    static bool ValidatePe64File(const std::wstring& path);
+    static bool ParseSha256SumsForAsset(const std::string& sumsText, const std::string& assetName, std::string& outHexLower);
 
     static bool NeedsYtDlp(const std::wstring& url);
     static std::wstring SanitizeFilename(const std::wstring& title);
@@ -47,16 +54,22 @@ private:
 
     void RefreshPathsLocked() const;
     void ApplyPendingSwapLocked();
+    bool TryLoadCachedVersionLocked();
+    void SaveCachedMetaLocked(const std::wstring& tag, const std::string& sha256) const;
+    UpdateStatus PerformVerifiedInstallOrUpdate(bool requireInstalled,
+                                                std::function<void(int pct)> onProgress,
+                                                std::wstring& outVersion,
+                                                std::wstring& outError);
     bool RunProcessCapture(const std::wstring& exePath, const std::wstring& args, std::string& outStdout, DWORD timeoutMs,
                            std::function<void(const std::string& line)> onLine = nullptr);
-    bool RunCurlDownload(const std::wstring& url, const std::wstring& outPath, DWORD timeoutMs,
-                         std::function<void(int pct)> onProgress);
 
     mutable std::mutex m_mutex;
     std::atomic<bool> m_bgBusy{ false };
+    std::atomic<bool> m_updateAvailable{ false };
     mutable bool m_pathsInit = false;
     mutable std::wstring m_baseDir;
     mutable std::wstring m_exePath;
+    mutable std::wstring m_metaPath;
     mutable std::wstring m_version;
     bool m_probedVersion = false;
 };

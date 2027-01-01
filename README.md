@@ -5,7 +5,7 @@
   <p><em>Real-time AI frame interpolation (RIFE v4.6 &amp; adaptive MEMC), zero black bars, YouTube/web playback, and auto-updating x64 modules in a single executable.</em></p>
 
   <p>
-    <a href="https://github.com/x-R0b0T-x/Z-Player/releases/latest"><img alt="Download Z-Player v1.0 Portable ZIP" src="https://img.shields.io/badge/DOWNLOAD_v1.0-PORTABLE_WINDOWS_x64-38BDF8?style=for-the-badge&logo=windows&logoColor=06080C&labelColor=0D111A"></a>
+    <a href="https://github.com/x-R0b0T-x/Z-Player/releases/latest"><img alt="Download Z-Player v1.1 Portable ZIP" src="https://img.shields.io/badge/DOWNLOAD_v1.1-PORTABLE_WINDOWS_x64-38BDF8?style=for-the-badge&logo=windows&logoColor=06080C&labelColor=0D111A"></a>
     &nbsp;
     <a href="https://github.com/x-R0b0T-x/Z-Player/stargazers"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/x-R0b0T-x/Z-Player?style=for-the-badge&logo=github&color=34D399&labelColor=0D111A"></a>
   </p>
@@ -57,8 +57,10 @@
 
 - **Real-Time 60 / 90 / 120+ FPS GPU Frame Interpolation**: Watch any 24 / 25 / 30 FPS video in silky-smooth motion using **RIFE v4.6** neural AI interpolation (Direct3D 11 compute shaders) or adaptive **MEMC** optical flow. Automatically detects your GPU, monitors frame times/VRAM, switches smoothly when needed, and pauses interpolation during fast seeks or speed changes.
 - **Ultra-Light Portable Single EXE (~10.7 MB)**: Zero installer, zero bloat, zero external runtimes required for core MP4/Media Foundation playback. Ready to run from any folder or USB drive, including custom `desktop.ini` folder icon support.
-- **Zero Black Bars (Auto Aspect-Ratio Fit)**: Automatically opens videos in normal mode fitted to the exact aspect ratio of the video and locks resizing to that ratio so no letterbox or pillarbox bars appear.
-- **On-Demand x64 FFmpeg & yt-dlp + Silent Auto-Updates**: Keep the executable tiny. Download official **FFmpeg 8.1 LGPL x64** and **yt-dlp x64** straight into `%LOCALAPPDATA%\Z-Player\` from Settings, play or remux-download YouTube/web videos, and let Z-Player silently check and stage updates in the background (every 12 hours).
+- **Smart MPC-BE-Style Resizing & Normal View Default**: Videos opened from Windows Explorer always start in normal view, automatically fitted to the monitor work area without ever overflowing (including tall 9:16 vertical videos), with smooth aspect-ratio-preserving resizing and zero distortion.
+- **10-Band Real-Time Graphic Equalizer**: Built-in ISO 10-band peaking biquad equalizer (31 Hz to 16 kHz, +-12 dB) with 5 presets (`Flat`, `Bass`, `Vocal`, `Rock`, `Electro`) accessible right before the `CC/ST` button, saved in `Z-Player.ini`.
+- **System Tray Minimize (Notification Area)**: On first close (`X`), Z-Player lets you choose between minimizing to the Windows notification area (ideal for background music & live radio) or exiting, remembers your choice, and lets you change it anytime in Settings.
+- **Secure On-Demand x64 FFmpeg & yt-dlp + Verified Updates**: Keep the executable tiny. Download official **FFmpeg 8.1 LGPL x64** and **yt-dlp x64** straight into `%LOCALAPPDATA%\Z-Player\` from Settings. `yt-dlp` updates use native HTTPS WinHTTP (no `curl.exe`), cryptographic SHA-256 verification against official `SHA2-256SUMS`, PE64 validation, atomic replacement, visual red/green update indicators, and a clean restart prompt.
 - **Pitch-Preserving Speed & Frame-Accurate Seeking**: Speed up or slow down playback (`Ctrl + Up / Down`) without distorting audio pitch. Scrub or tap Left/Right arrows with tight audio/video sync.
 - **60+ Video & Audio Formats + Custom File Icons**: Complete file association manager (video and audio columns with codec details) and Obsidian-styled file icons for MP4, MKV, AVI, MOV, WebM, MP3, FLAC, WAV, Opus, AAC, and more.
 - **Multi-Track MKV Audio & Subtitles**: Instant track switcher with ISO language names and support for SRT, ASS/SSA, WebVTT, and synchronized **LRC** lyrics.
@@ -69,7 +71,7 @@
 
 ## Quick Start
 
-1. Download **`Z-Player-v1.0-Portable-Windows-x64.zip`** from the [Releases](https://github.com/x-R0b0T-x/Z-Player/releases/latest) page.
+1. Download **`Z-Player-v1.1-Portable-Windows-x64.zip`** from the [Releases](https://github.com/x-R0b0T-x/Z-Player/releases/latest) page.
 2. Extract the **`Z-Player`** folder anywhere on your PC (includes `Z-Player.exe` and `desktop.ini` for the custom folder icon).
 3. Launch **`Z-Player.exe`**. Drop any video, audio file, link, or subtitle onto the window, or **right-click** anywhere to access all menus and settings.
 4. *(Optional)* Right-click -> **Settings** to download **FFmpeg x64** (for MKV/extra codecs) or **yt-dlp x64** (for YouTube/web streaming & downloads).
@@ -98,6 +100,28 @@
 | `Tab` / `Ctrl + J` | Toggle real-time FPS & GPU telemetry HUD |
 | `S` | Save PNG snapshot to Desktop |
 | `,` / `.` | Step frame backward / forward |
+
+---
+
+## Changelog
+
+<h3 align="center">Changes since v1.0 (v1.1 - 2027-01-01)</h3>
+
+**Added**
+- **10-Band Real-Time Equalizer**: Added an `EQ` button right before `ST`/`CC` with 10 ISO bands (`31 Hz` to `16 kHz`, +-12 dB), 5 presets (`Flat`, `Bass`, `Vocal`, `Rock`, `Electro`), click-free biquad DSP, and `Z-Player.ini` persistence.
+- **System Tray (Notification Area)**: Prompt on first click on the close button (`X`) to minimize Z-Player to the notification area or exit, with saved preference (editable in Settings) and right-click tray menu (`Open`, `Play / Pause`, `Exit`).
+- **Hover Glow & Restart Prompt**: Added a subtle smooth `#38BDF8` luminous hover halo on interface buttons and a clean restart confirmation modal after module updates.
+
+**Improved**
+- **Simplified Transport Bar & Cleaner Logo**: Removed redundant `-5s`, `+5s`, and `1x` buttons while keeping Play/Pause and all keyboard shortcuts intact; removed the background circle behind the Z-Player logo in audio view.
+- **Draggable Modals & Visual Update Status**: Settings and About dialogs can now be dragged freely by their headers; About includes a dedicated Changelog tab; module cards display red alerts when an update is available and confirm when already up to date.
+
+**Fixed**
+- **Smart Video Resizing, Normal View Default & Responsive Audio**: Videos opened from Windows Explorer always start in normal view and fit strictly inside the monitor work area (fixing tall vertical 9:16 videos), with MPC-BE-style aspect-preserving resizing and a `600x480` overlap-free audio layout.
+- **Secure `yt-dlp` Updater (Sophos Intercept X Compatible)**: Replaced `curl.exe` in `yt-dlp` updates with native HTTPS WinHTTP, official `SHA2-256SUMS` CNG verification, PE64 checks, and atomic `ReplaceFileW`.
+
+### v1.0 (2026-12-31)
+- Initial portable Windows x64 release with Direct3D 11 real-time RIFE v4.6 and MEMC interpolation, 60+ formats, MKV multi-track audio/subtitles, YouTube/web playback, Internet radio, audio visualizer, and EN/FR UI.
 
 ---
 

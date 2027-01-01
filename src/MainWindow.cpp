@@ -289,6 +289,7 @@ MainWindow::MainWindow() {
 }
 
 MainWindow::~MainWindow() {
+    RemoveTrayIcon();
     m_media.Close();
     ReleaseBrushes();
     m_gpu.Shutdown();
@@ -352,6 +353,7 @@ bool MainWindow::Create(HINSTANCE hInst, const DiagOptions& diag) {
     wc.lpszClassName = kClassName;
     RegisterClassExW(&wc);
 
+    bool explicitCompactDiag = (!m_diag.diagUi.empty() && _wcsicmp(m_diag.diagUi.c_str(), L"compact") == 0);
     bool fullUiDiag = (!m_diag.diagUi.empty() &&
         (_wcsicmp(m_diag.diagUi.c_str(), L"settings") == 0 ||
          _wcsicmp(m_diag.diagUi.c_str(), L"settings-fluid") == 0 ||
@@ -361,17 +363,24 @@ bool MainWindow::Create(HINSTANCE hInst, const DiagOptions& diag) {
          _wcsicmp(m_diag.diagUi.c_str(), L"subtitles") == 0 ||
          _wcsicmp(m_diag.diagUi.c_str(), L"about") == 0 ||
          _wcsicmp(m_diag.diagUi.c_str(), L"about-keys") == 0 ||
+         _wcsicmp(m_diag.diagUi.c_str(), L"about-changelog") == 0 ||
          _wcsicmp(m_diag.diagUi.c_str(), L"about-lic") == 0 ||
+         _wcsicmp(m_diag.diagUi.c_str(), L"close-prompt") == 0 ||
          _wcsicmp(m_diag.diagUi.c_str(), L"open-menu") == 0 ||
          _wcsicmp(m_diag.diagUi.c_str(), L"home") == 0));
-    m_compactMode = !fullUiDiag;
+    bool startNormal = fullUiDiag || (!m_diag.openFile.empty() && !explicitCompactDiag);
+    m_compactMode = !startNormal;
 
     UINT sysDpi = GetDpiForSystem();
     float initScale = (sysDpi > 0 ? (float)sysDpi : 96.0f) / 96.0f;
-    int w = (int)std::lround((m_compactMode ? m_compactW : m_normalW) * initScale);
-    int h = (int)std::lround((m_compactMode ? m_compactH : m_normalH) * initScale);
-    int sx = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
-    int sy = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
+    RECT workRc = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &workRc, 0);
+    int workW = std::max(320, (int)(workRc.right - workRc.left));
+    int workH = std::max(240, (int)(workRc.bottom - workRc.top));
+    int w = std::min(workW, (int)std::lround((m_compactMode ? m_compactW : m_normalW) * initScale));
+    int h = std::min(workH, (int)std::lround((m_compactMode ? m_compactH : m_normalH) * initScale));
+    int sx = workRc.left + (workW - w) / 2;
+    int sy = workRc.top + (workH - h) / 2;
 
     m_hwnd = CreateWindowExW(
         WS_EX_APPWINDOW | WS_EX_ACCEPTFILES | (m_settings.onTop ? WS_EX_TOPMOST : 0),
@@ -379,6 +388,7 @@ bool MainWindow::Create(HINSTANCE hInst, const DiagOptions& diag) {
         WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU,
         sx, sy, w, h, nullptr, nullptr, hInst, this);
     if (!m_hwnd) return false;
+    m_taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
 
     BOOL dark = TRUE;
     DwmSetWindowAttribute(m_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
@@ -402,6 +412,12 @@ bool MainWindow::Create(HINSTANCE hInst, const DiagOptions& diag) {
         m_gpu.IsRifeReady(),
         m_settings);
 
+    if (!m_diag.openFile.empty() && !m_diag.testYtDlp) {
+        if (ZFavorites::IsStreamUrl(m_diag.openFile) ||
+            GetFileAttributesW(m_diag.openFile.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            OpenFilePath(m_diag.openFile, true);
+        }
+    }
     ShowWindow(m_hwnd, SW_SHOW);
     UpdateWindow(m_hwnd);
     if (m_settings.startFullscreen && !m_diag.enabled) ToggleFullscreen();
@@ -442,15 +458,12 @@ bool MainWindow::Create(HINSTANCE hInst, const DiagOptions& diag) {
             }
         }).detach();
     }
+    if (!m_diag.enabled) {
+        TriggerModuleUpdateCheck();
+    }
     double now = NowSec(m_qpcFreq, m_startQpc);
     m_lastMouseMoveSec = now;
 
-    if (!m_diag.openFile.empty() && !m_diag.testYtDlp) {
-        if (ZFavorites::IsStreamUrl(m_diag.openFile) ||
-            GetFileAttributesW(m_diag.openFile.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            OpenFilePath(m_diag.openFile, true);
-        }
-    }
     if (!m_diag.diagUi.empty()) {
         if (_wcsicmp(m_diag.diagUi.c_str(), L"settings") == 0) { m_showSettings = true; m_settingsTab = 0; SyncAssocCheckboxes(); }
         else if (_wcsicmp(m_diag.diagUi.c_str(), L"settings-fluid") == 0) { m_showSettings = true; m_settingsTab = 1; SyncAssocCheckboxes(); }
@@ -459,11 +472,25 @@ bool MainWindow::Create(HINSTANCE hInst, const DiagOptions& diag) {
             m_showSettings = true; m_settingsTab = 2; SyncAssocCheckboxes();
             m_subPreviewUntilSec = now + 5.0;
         }
+        else if (_wcsicmp(m_diag.diagUi.c_str(), L"eq") == 0) {
+            if (m_compactMode) ToggleCompactMode();
+            m_showEqPopover = true;
+            m_lastMouseMoveSec = now;
+        }
+        else if (_wcsicmp(m_diag.diagUi.c_str(), L"restart-prompt") == 0) {
+            if (m_compactMode) ToggleCompactMode();
+            m_showRestartPrompt = true;
+            m_restartPromptMsg = Tr(L"Module update installed. Restart Z-Player now to apply it?",
+                                    L"Mise à jour installée. Redémarrer Z-Player maintenant pour l'appliquer ?");
+            m_lastMouseMoveSec = now;
+        }
         else if (_wcsicmp(m_diag.diagUi.c_str(), L"favorites") == 0) m_showFavorites = true;
         else if (_wcsicmp(m_diag.diagUi.c_str(), L"subtitles") == 0) m_showSubPopover = true;
         else if (_wcsicmp(m_diag.diagUi.c_str(), L"about") == 0) { m_showAbout = true; m_aboutTab = 0; }
         else if (_wcsicmp(m_diag.diagUi.c_str(), L"about-keys") == 0) { m_showAbout = true; m_aboutTab = 1; }
-        else if (_wcsicmp(m_diag.diagUi.c_str(), L"about-lic") == 0) { m_showAbout = true; m_aboutTab = 2; }
+        else if (_wcsicmp(m_diag.diagUi.c_str(), L"about-changelog") == 0) { m_showAbout = true; m_aboutTab = 2; }
+        else if (_wcsicmp(m_diag.diagUi.c_str(), L"about-lic") == 0) { m_showAbout = true; m_aboutTab = 3; }
+        else if (_wcsicmp(m_diag.diagUi.c_str(), L"close-prompt") == 0) { m_showClosePrompt = true; }
         else if (_wcsicmp(m_diag.diagUi.c_str(), L"open-menu") == 0) m_showOpenMenu = true;
         else if (_wcsicmp(m_diag.diagUi.c_str(), L"url-modal") == 0) {
             m_showUrlModal = true;
@@ -480,8 +507,24 @@ bool MainWindow::Create(HINSTANCE hInst, const DiagOptions& diag) {
             ShowOsd(Tr(L"Compact mode", L"Mode compact"));
         }
         else if (_wcsicmp(m_diag.diagUi.c_str(), L"tooltip") == 0) {
-            ToggleCompactMode();
+            if (m_compactMode) ToggleCompactMode();
             m_hoverHit = HIT_BAR_COMPACT;
+            m_lastMouseMoveSec = now;
+        }
+        else if (_wcsicmp(m_diag.diagUi.c_str(), L"hover-play") == 0) {
+            if (m_compactMode) ToggleCompactMode();
+            m_hoverHit = HIT_BAR_PLAY;
+            m_lastMouseMoveSec = now;
+        }
+        else if (_wcsicmp(m_diag.diagUi.c_str(), L"min-size") == 0) {
+            if (m_compactMode) ToggleCompactMode();
+            float minW = 600.0f, minH = 480.0f;
+            GetMinTrackSizeDip(minW, minH);
+            float sc = (m_gpu.GetDpi() > 0.0f ? m_gpu.GetDpi() : 96.0f) / 96.0f;
+            RECT wk = GetCurrentWorkArea();
+            int nw = (int)std::lround(minW * sc), nh = (int)std::lround(minH * sc);
+            SetWindowPos(m_hwnd, nullptr, wk.left + ((wk.right - wk.left) - nw) / 2,
+                         wk.top + ((wk.bottom - wk.top) - nh) / 2, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE);
             m_lastMouseMoveSec = now;
         }
         else if (_wcsicmp(m_diag.diagUi.c_str(), L"home") == 0) {
@@ -589,6 +632,7 @@ void MainWindow::OpenFilePath(const std::wstring& rawPath, bool addToPlaylist) {
     m_currentWebTitle.clear();
     m_ytGen.fetch_add(1);
 
+    bool wasOpen = m_media.IsOpen();
     std::wstring err;
     ResetFramePair();
     m_totalInFrames = 0;
@@ -626,13 +670,19 @@ void MainWindow::OpenFilePath(const std::wstring& rawPath, bool addToPlaylist) {
     m_media.SetVolume((float)m_settings.volume / 100.0f);
     m_media.SetMuted(m_settings.muted);
     m_media.SetSpeed(m_speed);
+    m_media.SetEqualizer(m_settings.eqEnabled, m_settings.eqBands);
 
     double now = NowSec(m_qpcFreq, m_startQpc);
     if (m_media.HasVideo()) {
         m_interpMgr.NotifyVideoChanged(m_media.GetVideoWidth(), m_media.GetVideoHeight(), m_media.GetSourceFps(), now);
-        bool wasCompact = m_compactMode;
-        if (m_compactMode) m_compactMode = false;
-        FitWindowToVideo(!wasCompact);
+        // Always start video playback in normal view; compact mode is entered only voluntarily.
+        m_compactMode = false;
+        FitWindowToVideo(false);
+    } else {
+        if (!wasOpen && m_compactMode) {
+            m_compactMode = false;
+        }
+        EnsureAudioWindowSize();
     }
 
     if (addToPlaylist && !ZFavorites::IsStreamUrl(path)) {
@@ -773,46 +823,229 @@ void MainWindow::StartDownloadWebUrl(const std::wstring& url, const std::wstring
     }).detach();
 }
 
+void MainWindow::TriggerModuleUpdateCheck() {
+    bool expected = false;
+    if (!m_modCheckRunning.compare_exchange_strong(expected, true)) return;
+    std::thread([this]() {
+        struct Guard { std::atomic<bool>& f; ~Guard() { f.store(false); } } g{ m_modCheckRunning };
+        if (CodecRuntime::Instance().IsInstalled()) {
+            CodecRuntime::Instance().CheckUpdateAvailable(nullptr);
+        }
+        if (YtDlpRuntime::Instance().IsInstalled()) {
+            YtDlpRuntime::Instance().CheckUpdateAvailable(nullptr);
+        }
+    }).detach();
+}
+
+void MainWindow::RestartApplication() {
+    RemoveTrayIcon();
+    ZPSettings::Save(m_settings);
+    std::wstring reopenArg;
+    if (!m_currentWebUrl.empty()) reopenArg = m_currentWebUrl;
+    else if (m_media.IsOpen()) reopenArg = m_media.GetCurrentPath();
+
+    m_media.Close();
+
+    WCHAR exePath[MAX_PATH * 2] = {};
+    if (GetModuleFileNameW(nullptr, exePath, (DWORD)std::size(exePath)) > 0) {
+        std::wstring params = reopenArg.empty() ? L"" : (L"\"" + reopenArg + L"\"");
+        ShellExecuteW(nullptr, L"open", exePath, params.empty() ? nullptr : params.c_str(), nullptr, SW_SHOWNORMAL);
+    }
+    DestroyWindow(m_hwnd);
+}
+
+void MainWindow::AddTrayIcon() {
+    if (!m_hwnd || m_trayIconAdded) return;
+    NOTIFYICONDATAW nid = {};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = m_hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_ZP_TRAY_ICON;
+    nid.hIcon = (HICON)LoadImageW(m_hInst, MAKEINTRESOURCEW(101), IMAGE_ICON,
+                                  GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+    if (!nid.hIcon) nid.hIcon = LoadIconW(m_hInst, MAKEINTRESOURCEW(101));
+    wcscpy_s(nid.szTip, L"Z-Player v1.1");
+    if (Shell_NotifyIconW(NIM_ADD, &nid)) {
+        m_trayIconAdded = true;
+    }
+}
+
+void MainWindow::RemoveTrayIcon() {
+    if (!m_trayIconAdded || !m_hwnd) return;
+    NOTIFYICONDATAW nid = {};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = m_hwnd;
+    nid.uID = 1;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+    m_trayIconAdded = false;
+    m_inTray = false;
+}
+
+void MainWindow::MinimizeToTray() {
+    if (!m_hwnd) return;
+    m_showClosePrompt = false;
+    m_showContextMenu = false;
+    AddTrayIcon();
+    if (m_trayIconAdded) {
+        m_inTray = true;
+        ShowWindow(m_hwnd, SW_HIDE);
+    } else {
+        ShowWindow(m_hwnd, SW_MINIMIZE);
+    }
+}
+
+void MainWindow::RestoreFromTray() {
+    if (!m_hwnd) return;
+    m_inTray = false;
+    RemoveTrayIcon();
+    ShowWindow(m_hwnd, SW_SHOW);
+    if (IsIconic(m_hwnd)) ShowWindow(m_hwnd, SW_RESTORE);
+    SetForegroundWindow(m_hwnd);
+    m_lastMouseMoveSec = NowSec(m_qpcFreq, m_startQpc);
+}
+
+void MainWindow::ShowTrayContextMenu() {
+    HMENU hMenu = CreatePopupMenu();
+    if (!hMenu) return;
+    AppendMenuW(hMenu, MF_STRING, 1, Tr(L"Open Z-Player", L"Ouvrir Z-Player"));
+    SetMenuDefaultItem(hMenu, 1, FALSE);
+    if (m_media.IsOpen()) {
+        AppendMenuW(hMenu, MF_STRING, 2, m_media.IsPlaying() ? Tr(L"Pause", L"Pause") : Tr(L"Play", L"Lecture"));
+    }
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(hMenu, MF_STRING, 3, Tr(L"Exit Z-Player", L"Quitter Z-Player"));
+
+    POINT pt = {};
+    GetCursorPos(&pt);
+    SetForegroundWindow(m_hwnd);
+    UINT cmd = TrackPopupMenu(hMenu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+                              pt.x, pt.y, 0, m_hwnd, nullptr);
+    DestroyMenu(hMenu);
+    PostMessageW(m_hwnd, WM_NULL, 0, 0);
+
+    if (cmd == 1) {
+        RestoreFromTray();
+    } else if (cmd == 2 && m_media.IsOpen()) {
+        if (m_media.IsPlaying()) m_media.Pause();
+        else m_media.Play();
+    } else if (cmd == 3) {
+        RemoveTrayIcon();
+        DestroyWindow(m_hwnd);
+    }
+}
+
+void MainWindow::HandleCloseRequest() {
+    if (m_diag.enabled || m_settings.closeAction == 2) {
+        RemoveTrayIcon();
+        DestroyWindow(m_hwnd);
+        return;
+    }
+    if (m_settings.closeAction == 1) {
+        MinimizeToTray();
+        return;
+    }
+    // First-time close: ask user whether to minimize to notification area or exit
+    m_showContextMenu = false;
+    m_showOpenMenu = false;
+    m_showPopover = false;
+    m_showEqPopover = false;
+    m_showSubPopover = false;
+    m_showClosePrompt = true;
+}
+
+void MainWindow::ApplyEqPreset(int presetIdx) {
+    static constexpr float kPresets[5][10] = {
+        {  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f }, // Flat
+        {  6.0f,  5.0f,  3.5f,  1.5f,  0.0f,  0.0f,  0.0f,  1.0f,  1.5f,  1.5f }, // Bass
+        { -2.0f, -1.5f,  0.0f,  2.5f,  4.0f,  4.0f,  3.0f,  1.5f,  0.0f, -1.0f }, // Vocal
+        {  4.0f,  3.0f,  1.0f, -1.0f, -1.5f,  0.5f,  2.5f,  3.5f,  4.0f,  3.5f }, // Rock
+        {  5.0f,  4.0f,  1.5f,  0.0f, -1.5f,  1.0f,  2.5f,  4.0f,  5.0f,  4.5f }  // Electro
+    };
+    int idx = std::clamp(presetIdx, 0, 4);
+    for (int i = 0; i < 10; ++i) m_settings.eqBands[i] = kPresets[idx][i];
+    m_settings.eqPreset = idx;
+    if (idx != 0) m_settings.eqEnabled = true;
+    m_media.SetEqualizer(m_settings.eqEnabled, m_settings.eqBands);
+    ZPSettings::Save(m_settings);
+}
+
+void MainWindow::SetEqBandFromY(int bandIdx, float mouseY) {
+    if (bandIdx < 0 || bandIdx >= 10) return;
+    const D2D1_RECT_F& tr = m_eqBandTracks[bandIdx];
+    float h = std::max(1.0f, tr.bottom - tr.top);
+    float r = std::clamp((mouseY - tr.top) / h, 0.0f, 1.0f);
+    float db = (1.0f - 2.0f * r) * 12.0f;
+    db = std::round(db * 2.0f) * 0.5f; // crisp 0.5 dB steps
+    if (std::fabs(db) < 0.35f) db = 0.0f;
+    m_settings.eqBands[bandIdx] = std::clamp(db, -12.0f, 12.0f);
+    m_settings.eqPreset = -1;
+    m_settings.eqEnabled = true;
+    m_media.SetEqualizer(m_settings.eqEnabled, m_settings.eqBands);
+}
+
 void MainWindow::StartModuleDownload(int which) {
     if (which == 1) {
         if (m_ffModDownloading.load()) return;
         m_ffModDownloading.store(true);
         m_ffModProgress.store(0);
-        ShowOsd(Tr(L"Downloading FFmpeg x64...", L"Téléchargement FFmpeg x64..."));
+        ShowOsd(Tr(L"Checking / downloading FFmpeg x64...", L"Vérification / téléchargement FFmpeg x64..."));
         std::thread([this]() {
             auto postUpd = [this](int pct, const std::wstring& txt) {
                 auto* m = new ModUpdateMsg{ 1, pct, txt };
                 if (!IsWindow(m_hwnd) || !PostMessageW(m_hwnd, WM_ZP_MOD_UPDATE, 0, reinterpret_cast<LPARAM>(m))) delete m;
             };
             std::wstring err;
+            auto st = CodecRuntime::UpdateStatus::Failed;
             bool ok = CodecRuntime::Instance().DownloadAndInstall([&](int p) {
                 m_ffModProgress.store(p);
                 postUpd(p, L"");
-            }, err);
+            }, err, &st);
             m_ffModDownloading.store(false);
             m_ffModProgress.store(-1);
-            if (ok) postUpd(101, CodecRuntime::Instance().GetFfmpegVersion());
-            else postUpd(-1, err);
+            if (ok) {
+                std::wstring v = CodecRuntime::Instance().GetFfmpegVersion();
+                if (st == CodecRuntime::UpdateStatus::UpToDate) {
+                    postUpd(102, v);
+                } else if (st == CodecRuntime::UpdateStatus::StagedForRestart) {
+                    postUpd(103, v);
+                } else {
+                    postUpd(101, v);
+                }
+            } else {
+                postUpd(-1, err);
+            }
         }).detach();
     } else if (which == 2) {
         if (m_ytModDownloading.load()) return;
         m_ytModDownloading.store(true);
         m_ytModProgress.store(0);
-        ShowOsd(Tr(L"Downloading yt-dlp x64...", L"Téléchargement yt-dlp x64..."));
+        ShowOsd(Tr(L"Checking / downloading yt-dlp x64...", L"Vérification / téléchargement yt-dlp x64..."));
         std::thread([this]() {
             auto postUpd = [this](int pct, const std::wstring& txt) {
                 auto* m = new ModUpdateMsg{ 2, pct, txt };
                 if (!IsWindow(m_hwnd) || !PostMessageW(m_hwnd, WM_ZP_MOD_UPDATE, 0, reinterpret_cast<LPARAM>(m))) delete m;
             };
             std::wstring err;
+            auto st = YtDlpRuntime::UpdateStatus::Failed;
             bool ok = YtDlpRuntime::Instance().DownloadAndInstall([&](int p) {
                 m_ytModProgress.store(p);
                 postUpd(p, L"");
-            }, err);
+            }, err, &st);
             m_ytModDownloading.store(false);
             m_ytModProgress.store(-1);
-            if (ok) postUpd(101, YtDlpRuntime::Instance().GetVersion());
-            else postUpd(-1, err);
+            if (ok) {
+                std::wstring v = YtDlpRuntime::Instance().GetVersion();
+                if (st == YtDlpRuntime::UpdateStatus::UpToDate) {
+                    postUpd(102, v);
+                } else if (st == YtDlpRuntime::UpdateStatus::StagedForRestart) {
+                    postUpd(103, v);
+                } else {
+                    postUpd(101, v);
+                }
+            } else {
+                postUpd(-1, err);
+            }
         }).detach();
     }
 }
@@ -821,6 +1054,7 @@ void MainWindow::ShowOpenUrlDialog() {
     m_showOpenMenu = false;
     m_showContextMenu = false;
     m_showPopover = false;
+    m_showEqPopover = false;
     m_showSubPopover = false;
     m_showPlaylist = false;
     m_showFavorites = false;
@@ -926,56 +1160,156 @@ void MainWindow::ToggleFullscreen() {
     }
 }
 
+RECT MainWindow::GetCurrentWorkArea() const {
+    MONITORINFO mi = { sizeof(mi) };
+    HMONITOR mon = m_hwnd ? MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTOPRIMARY)
+                          : MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+        return mi.rcWork;
+    }
+    RECT rc = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &rc, 0);
+    return rc;
+}
+
+void MainWindow::GetMinTrackSizeDip(float& outMinW, float& outMinH) const {
+    if (!m_media.IsOpen()) {
+        outMinW = 540.0f;
+        outMinH = 380.0f;
+    } else if (m_compactMode) {
+        if (m_media.HasVideo()) {
+            outMinW = 320.0f;
+            outMinH = 180.0f;
+        } else {
+            outMinW = 340.0f;
+            outMinH = 220.0f;
+        }
+    } else if (m_media.HasVideo()) {
+        outMinW = 480.0f;
+        outMinH = 300.0f;
+    } else {
+        outMinW = 600.0f;
+        outMinH = 480.0f;
+    }
+
+    float scale = (m_gpu.GetDpi() > 0.0f ? m_gpu.GetDpi() : 96.0f) / 96.0f;
+    RECT wk = GetCurrentWorkArea();
+    float workDipW = std::max(320.0f, (float)(wk.right - wk.left) / scale);
+    float workDipH = std::max(240.0f, (float)(wk.bottom - wk.top) / scale);
+    outMinW = std::min(outMinW, workDipW * 0.90f);
+    outMinH = std::min(outMinH, workDipH * 0.90f);
+}
+
+void MainWindow::EnsureAudioWindowSize() {
+    if (!m_hwnd || m_fullscreen || IsZoomed(m_hwnd)) return;
+    float scale = (m_gpu.GetDpi() > 0.0f ? m_gpu.GetDpi() : 96.0f) / 96.0f;
+    float minDipW = 600.0f, minDipH = 480.0f;
+    GetMinTrackSizeDip(minDipW, minDipH);
+
+    RECT wk = GetCurrentWorkArea();
+    int workW = std::max(320, (int)(wk.right - wk.left));
+    int workH = std::max(240, (int)(wk.bottom - wk.top));
+    int minW = (int)std::lround(minDipW * scale);
+    int minH = (int)std::lround(minDipH * scale);
+    int maxW = (int)std::lround((double)workW * 0.92);
+    int maxH = (int)std::lround((double)workH * 0.90);
+
+    RECT wr = {};
+    GetWindowRect(m_hwnd, &wr);
+    int curW = wr.right - wr.left;
+    int curH = wr.bottom - wr.top;
+    int cx = (wr.left + wr.right) / 2;
+    int cy = (wr.top + wr.bottom) / 2;
+
+    int newW = std::clamp(curW, minW, std::max(minW, maxW));
+    int newH = std::clamp(curH, minH, std::max(minH, maxH));
+    int nx = cx - newW / 2;
+    int ny = cy - newH / 2;
+    if (nx < wk.left) nx = wk.left;
+    if (ny < wk.top) ny = wk.top;
+    if (nx + newW > wk.right) nx = wk.right - newW;
+    if (ny + newH > wk.bottom) ny = wk.bottom - newH;
+
+    if (newW != curW || newH != curH || nx != wr.left || ny != wr.top) {
+        SetWindowPos(m_hwnd, nullptr, nx, ny, newW, newH, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
 void MainWindow::FitWindowToVideo(bool preferCurrentWidth) {
     if (!m_media.IsOpen() || !m_media.HasVideo() || m_fullscreen || IsZoomed(m_hwnd)) return;
     int vw = m_media.GetVideoWidth();
     int vh = m_media.GetVideoHeight();
     if (vw <= 0 || vh <= 0) return;
 
-    double aspect = (double)vw / (double)vh;
-    float scale = (m_gpu.GetDpi() > 0.0f ? m_gpu.GetDpi() : 96.0f) / 96.0f;
+    const double aspect = (double)vw / (double)vh;
+    const float scale = (m_gpu.GetDpi() > 0.0f ? m_gpu.GetDpi() : 96.0f) / 96.0f;
     RECT wr = {};
     GetWindowRect(m_hwnd, &wr);
     int curW = wr.right - wr.left;
     int cx = (wr.left + wr.right) / 2;
     int cy = (wr.top + wr.bottom) / 2;
 
-    MONITORINFO mi = { sizeof(mi) };
-    double workW = 1920.0, workH = 1040.0;
-    if (GetMonitorInfoW(MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTOPRIMARY), &mi)) {
-        workW = (double)(mi.rcWork.right - mi.rcWork.left);
-        workH = (double)(mi.rcWork.bottom - mi.rcWork.top);
+    RECT wk = GetCurrentWorkArea();
+    const double workW = std::max(320.0, (double)(wk.right - wk.left));
+    const double workH = std::max(240.0, (double)(wk.bottom - wk.top));
+
+    float minDipW = 480.0f, minDipH = 300.0f;
+    GetMinTrackSizeDip(minDipW, minDipH);
+    const double minW = (double)minDipW * scale;
+    const double minH = (double)minDipH * scale;
+
+    double maxW = m_compactMode ? std::min((double)m_compactW * scale, workW * 0.65) : (workW * 0.90);
+    double maxH = m_compactMode ? std::min((double)m_compactH * scale, workH * 0.55) : (workH * 0.88);
+    maxW = std::max(maxW, minW);
+    maxH = std::max(maxH, minH);
+
+    double w = 0.0, h = 0.0;
+    if (m_compactMode) {
+        w = maxW;
+        h = w / aspect;
+        if (h > maxH) {
+            h = maxH;
+            w = h * aspect;
+        }
+    } else if (preferCurrentWidth) {
+        w = std::clamp((double)curW, minW, maxW);
+        h = w / aspect;
+        if (h > maxH) {
+            h = maxH;
+            w = h * aspect;
+        }
+    } else {
+        // MPC-BE style: start from native video size, scale proportionally to fit monitor work area.
+        w = (double)vw;
+        h = (double)vh;
+        if (w > maxW || h > maxH) {
+            double f = std::min(maxW / w, maxH / h);
+            w *= f;
+            h *= f;
+        }
+        if (w < minW || h < minH) {
+            double fUp = std::max(minW / w, minH / h);
+            double fCap = std::min(maxW / w, maxH / h);
+            double f = std::min(fUp, fCap);
+            if (f > 1.0) {
+                w *= f;
+                h *= f;
+            }
+        }
     }
 
-    double baseMinW = (m_compactMode ? 340.0 : 760.0) * scale;
-    double baseMinH = (m_compactMode ? 160.0 : 320.0) * scale;
-    double minW = baseMinW, minH = baseMinW / aspect;
-    if (minH < baseMinH) { minH = baseMinH; minW = minH * aspect; }
-
-    double maxW = workW * 0.94;
-    double maxH = workH * 0.90;
-    if (minW > maxW) { minW = maxW; minH = minW / aspect; }
-    if (minH > maxH) { minH = maxH; minW = minH * aspect; }
-
-    double w = preferCurrentWidth
-        ? (double)curW
-        : ((m_compactMode ? m_compactW : std::max(760.0f, m_normalW)) * scale);
+    // Never exceed work area and never go below usable UI minimum (renderer preserves exact video ratio).
     w = std::clamp(w, minW, maxW);
-    double h = w / aspect;
-    if (h > maxH) { h = maxH; w = h * aspect; }
-    if (h < minH) { h = minH; w = h * aspect; }
-    if (w > maxW) { w = maxW; h = w / aspect; }
+    h = std::clamp(h, minH, maxH);
 
-    int newW = std::max(1, (int)std::lround(w));
-    int newH = std::max(1, (int)std::lround(h));
+    int newW = std::min((int)(wk.right - wk.left), std::max(1, (int)std::lround(w)));
+    int newH = std::min((int)(wk.bottom - wk.top), std::max(1, (int)std::lround(h)));
     int nx = cx - newW / 2;
     int ny = cy - newH / 2;
-    if (GetMonitorInfoW(MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTOPRIMARY), &mi)) {
-        if (nx < mi.rcWork.left) nx = mi.rcWork.left;
-        if (ny < mi.rcWork.top) ny = mi.rcWork.top;
-        if (nx + newW > mi.rcWork.right) nx = mi.rcWork.right - newW;
-        if (ny + newH > mi.rcWork.bottom) ny = mi.rcWork.bottom - newH;
-    }
+    if (nx < wk.left) nx = wk.left;
+    if (ny < wk.top) ny = wk.top;
+    if (nx + newW > wk.right) nx = wk.right - newW;
+    if (ny + newH > wk.bottom) ny = wk.bottom - newH;
     SetWindowPos(m_hwnd, nullptr, nx, ny, newW, newH, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
@@ -983,6 +1317,7 @@ void MainWindow::ToggleCompactMode(bool forModal) {
     if (m_fullscreen) ToggleFullscreen();
     m_showOpenMenu = false;
     m_showPopover = false;
+    m_showEqPopover = false;
     m_showSubPopover = false;
     m_showPlaylist = false;
     m_showFavorites = false;
@@ -1015,18 +1350,18 @@ void MainWindow::ToggleCompactMode(bool forModal) {
             FitWindowToVideo(false);
         } else {
             float tgtDipW = m_compactMode ? m_compactW : std::max(760.0f, m_normalW);
-            float tgtDipH = m_compactMode ? m_compactH : std::max(forModal ? 620.0f : 440.0f, m_normalH);
-            int newW = (int)std::lround(tgtDipW * scale);
-            int newH = (int)std::lround(tgtDipH * scale);
+            float tgtDipH = m_compactMode ? m_compactH : std::max(forModal ? 620.0f : 480.0f, m_normalH);
+            RECT wk = GetCurrentWorkArea();
+            int workW = std::max(320, (int)(wk.right - wk.left));
+            int workH = std::max(240, (int)(wk.bottom - wk.top));
+            int newW = std::min(workW, (int)std::lround(tgtDipW * scale));
+            int newH = std::min(workH, (int)std::lround(tgtDipH * scale));
             int nx = centerX - newW / 2;
             int ny = centerY - newH / 2;
-            MONITORINFO mi = { sizeof(mi) };
-            if (GetMonitorInfoW(MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTOPRIMARY), &mi)) {
-                if (nx < mi.rcWork.left) nx = mi.rcWork.left;
-                if (ny < mi.rcWork.top) ny = mi.rcWork.top;
-                if (nx + newW > mi.rcWork.right) nx = mi.rcWork.right - newW;
-                if (ny + newH > mi.rcWork.bottom) ny = mi.rcWork.bottom - newH;
-            }
+            if (nx < wk.left) nx = wk.left;
+            if (ny < wk.top) ny = wk.top;
+            if (nx + newW > wk.right) nx = wk.right - newW;
+            if (ny + newH > wk.bottom) ny = wk.bottom - newH;
             SetWindowPos(m_hwnd, nullptr, nx, ny, newW, newH, SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }
@@ -1201,6 +1536,67 @@ void MainWindow::StrokeRoundRect(ID2D1DeviceContext* dc, const D2D1_RECT_F& r, f
     dc->DrawRoundedRectangle(D2D1::RoundedRect(r, rad, rad), m_brush.Get(), stroke);
 }
 
+void MainWindow::UpdateHoverGlows(double now) {
+    const float dt = (m_lastGlowTickSec > 0.0) ? (float)std::clamp(now - m_lastGlowTickSec, 0.0, 0.05) : 0.016f;
+    m_lastGlowTickSec = now;
+
+    const int active = (m_hoverHit != HIT_NONE && m_hoverHit != HIT_UI_CONSUME && m_hoverHit != HIT_BAR_SEEK && m_hoverHit != HIT_BAR_VOL)
+        ? m_hoverHit : HIT_NONE;
+
+    bool foundActive = false;
+    for (auto& kv : m_hoverGlows) {
+        if (kv.first == active) {
+            kv.second = std::min(1.0f, kv.second + dt * 9.5f);
+            foundActive = true;
+        } else {
+            kv.second = std::max(0.0f, kv.second - dt * 7.5f);
+        }
+    }
+    if (active != HIT_NONE && !foundActive) {
+        m_hoverGlows.push_back({ active, std::min(1.0f, dt * 9.5f) });
+    }
+    m_hoverGlows.erase(
+        std::remove_if(m_hoverGlows.begin(), m_hoverGlows.end(),
+            [active](const std::pair<int, float>& kv) { return kv.first != active && kv.second <= 0.004f; }),
+        m_hoverGlows.end());
+}
+
+float MainWindow::GetHoverGlow(int id) const {
+    for (const auto& kv : m_hoverGlows) {
+        if (kv.first == id) {
+            float t = std::clamp(kv.second, 0.0f, 1.0f);
+            return t * t * (3.0f - 2.0f * t);
+        }
+    }
+    return 0.0f;
+}
+
+void MainWindow::DrawButtonGlow(ID2D1DeviceContext* dc, const D2D1_RECT_F& r, float rad, float intensity, float alpha) {
+    float g = std::clamp(intensity, 0.0f, 1.0f) * std::clamp(alpha, 0.0f, 1.0f);
+    if (g <= 0.005f) return;
+    // Exact Play/Pause color (#38BDF8 / kIceBlue): subtle layered outer halo + delicate rim
+    static constexpr float kSpreads[3] = { 4.5f, 2.5f, 1.0f };
+    static constexpr float kAlphas[3]  = { 0.065f, 0.125f, 0.21f };
+    for (int i = 0; i < 3; ++i) {
+        float sp = kSpreads[i];
+        D2D1_RECT_F gr = D2D1::RectF(r.left - sp, r.top - sp, r.right + sp, r.bottom + sp);
+        FillRoundRect(dc, gr, rad + sp, Hex(0x38BDF8, kAlphas[i] * g));
+    }
+    StrokeRoundRect(dc, r, rad, Hex(0x38BDF8, 0.52f * g), 1.1f);
+}
+
+void MainWindow::DrawCircleGlow(ID2D1DeviceContext* dc, float cx, float cy, float radius, float intensity, float alpha) {
+    float g = std::clamp(intensity, 0.0f, 1.0f) * std::clamp(alpha, 0.0f, 1.0f);
+    if (g <= 0.005f) return;
+    static constexpr float kSpreads[3] = { 6.5f, 3.8f, 1.6f };
+    static constexpr float kAlphas[3]  = { 0.08f, 0.15f, 0.25f };
+    for (int i = 0; i < 3; ++i) {
+        float rr = radius + kSpreads[i];
+        m_brush->SetColor(Hex(0x38BDF8, kAlphas[i] * g));
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rr, rr), m_brush.Get());
+    }
+}
+
 void MainWindow::DrawTextStr(ID2D1DeviceContext* dc, const std::wstring& s, IDWriteTextFormat* fmt,
     const D2D1_RECT_F& r, D2D1_COLOR_F col, DWRITE_TEXT_ALIGNMENT align, DWRITE_PARAGRAPH_ALIGNMENT valign)
 {
@@ -1278,7 +1674,7 @@ void MainWindow::DrawTopBar(ID2D1DeviceContext* dc, float w, float alpha) {
 
     DrawObsidianLogo(dc, D2D1::RectF(14, 10, 38, 34), true);
     DrawTextStr(dc, L"Z-Player", m_fmtTitle.Get(), D2D1::RectF(46, 0, 118, kTopBarH), kIceBlue);
-    DrawTextStr(dc, L"v1.0", m_fmtMicro.Get(), D2D1::RectF(108, 2, 142, kTopBarH), kTextMain);
+    DrawTextStr(dc, L"v1.1", m_fmtMicro.Get(), D2D1::RectF(108, 2, 142, kTopBarH), kTextMain);
 
     if (m_media.IsOpen()) {
         std::wstring title = BaseName(m_media.GetCurrentPath());
@@ -1287,9 +1683,12 @@ void MainWindow::DrawTopBar(ID2D1DeviceContext* dc, float w, float alpha) {
         }
         m_brush->SetColor(D2D1::ColorF(1, 1, 1, 0.22f * alpha));
         dc->DrawLine(D2D1::Point2F(144, 14), D2D1::Point2F(144, 30), m_brush.Get(), 1.0f);
-        DrawTextStr(dc, title, m_fmtSmall.Get(),
-            D2D1::RectF(156, 0, std::max(156.0f, w - 270.0f), kTopBarH),
-            D2D1::ColorF(0.80f, 0.86f, 0.94f, 0.78f * alpha));
+        float titleRight = std::max(156.0f, w - 256.0f);
+        if (titleRight > 176.0f) {
+            DrawTextStr(dc, title, m_fmtSmall.Get(),
+                D2D1::RectF(156, 0, titleRight, kTopBarH),
+                D2D1::ColorF(0.80f, 0.86f, 0.94f, 0.78f * alpha));
+        }
     }
 
     float rx = w - 10.0f;
@@ -1297,6 +1696,7 @@ void MainWindow::DrawTopBar(ID2D1DeviceContext* dc, float w, float alpha) {
         D2D1_RECT_F br = D2D1::RectF(rx - 32.0f, 8.0f, rx, 36.0f);
         m_hits.push_back({ br, id });
         bool hov = (m_hoverHit == id);
+        if (!isClose) DrawButtonGlow(dc, br, 6.0f, GetHoverGlow(id), alpha);
         if (hov) FillRoundRect(dc, br, 6.0f, isClose ? Hex(0xEF4444, 0.85f * alpha) : D2D1::ColorF(1, 1, 1, 0.12f * alpha));
         float cx = (br.left + br.right) * 0.5f, cy = (br.top + br.bottom) * 0.5f;
         m_brush->SetColor(D2D1::ColorF(hov ? 1.0f : 0.78f, hov ? 1.0f : 0.82f, hov ? 1.0f : 0.88f, alpha));
@@ -1352,6 +1752,7 @@ void MainWindow::DrawTopBar(ID2D1DeviceContext* dc, float w, float alpha) {
 
     D2D1_RECT_F pillR = D2D1::RectF(rx - 122.0f, 9.0f, rx, 35.0f);
     m_hits.push_back({ pillR, HIT_FPS_PILL });
+    DrawButtonGlow(dc, pillR, 13.0f, GetHoverGlow(HIT_FPS_PILL), alpha);
     FillRoundRect(dc, pillR, 13.0f, isActive ? D2D1::ColorF(dotCol.r, dotCol.g, dotCol.b, 0.16f * alpha) : D2D1::ColorF(1, 1, 1, 0.07f * alpha));
     StrokeRoundRect(dc, pillR, 13.0f, isActive ? D2D1::ColorF(dotCol.r, dotCol.g, dotCol.b, 0.45f * alpha) : D2D1::ColorF(1, 1, 1, 0.16f * alpha));
     m_brush->SetColor(D2D1::ColorF(dotCol.r, dotCol.g, dotCol.b, alpha));
@@ -1382,6 +1783,7 @@ void MainWindow::DrawHomeView(ID2D1DeviceContext* dc, float w, float h) {
     D2D1_RECT_F dz = D2D1::RectF(cx - dzW * 0.5f, cy + 52, cx + dzW * 0.5f, cy + 140);
     m_hits.push_back({ dz, HIT_HOME_DROP });
     bool hovDz = (m_hoverHit == HIT_HOME_DROP);
+    DrawButtonGlow(dc, dz, 16.0f, GetHoverGlow(HIT_HOME_DROP), 0.75f);
     FillRoundRect(dc, dz, 16.0f, hovDz ? Hex(0x38BDF8, 0.09f) : D2D1::ColorF(1, 1, 1, 0.03f));
     StrokeRoundRect(dc, dz, 16.0f, hovDz ? kIceBlue : D2D1::ColorF(1, 1, 1, 0.16f), 1.25f);
     DrawTextStr(dc, Tr(L"Drop a video, audio, link or subtitle here", L"Glissez une vidéo, audio, lien ou sous-titres ici"),
@@ -1419,13 +1821,14 @@ void MainWindow::DrawCompactHomeView(ID2D1DeviceContext* dc, float w, float h) {
     // Minimal top strip
     DrawObsidianLogo(dc, D2D1::RectF(14, 10, 36, 32), true);
     DrawTextStr(dc, L"Z-Player", m_fmtTitle.Get(), D2D1::RectF(42, 0, 114, kTopBarH), kIceBlue);
-    DrawTextStr(dc, L"v1.0", m_fmtMicro.Get(), D2D1::RectF(104, 2, 138, kTopBarH), kTextMain);
+    DrawTextStr(dc, L"v1.1", m_fmtMicro.Get(), D2D1::RectF(104, 2, 138, kTopBarH), kTextMain);
 
     float rx = w - 10.0f;
     auto miniWinBtn = [&](int id, bool isClose) {
         D2D1_RECT_F br = D2D1::RectF(rx - 28.0f, 8.0f, rx, 34.0f);
         m_hits.push_back({ br, id });
         bool hov = (m_hoverHit == id);
+        if (!isClose) DrawButtonGlow(dc, br, 6.0f, GetHoverGlow(id), 1.0f);
         if (hov) FillRoundRect(dc, br, 6.0f, isClose ? Hex(0xEF4444, 0.85f) : D2D1::ColorF(1, 1, 1, 0.12f));
         float cx = (br.left + br.right) * 0.5f, cy = (br.top + br.bottom) * 0.5f;
         m_brush->SetColor(D2D1::ColorF(hov ? 1.0f : 0.78f, hov ? 1.0f : 0.82f, hov ? 1.0f : 0.88f, 1.0f));
@@ -1462,6 +1865,7 @@ void MainWindow::DrawCompactHomeView(ID2D1DeviceContext* dc, float w, float h) {
     D2D1_RECT_F dz = D2D1::RectF(cx - dzW * 0.5f, dzTop, cx + dzW * 0.5f, dzBottom);
     m_hits.push_back({ dz, HIT_HOME_DROP });
     bool hovDz = (m_hoverHit == HIT_HOME_DROP);
+    DrawButtonGlow(dc, dz, 14.0f, GetHoverGlow(HIT_HOME_DROP), 0.75f);
     FillRoundRect(dc, dz, 14.0f, hovDz ? Hex(0x38BDF8, 0.10f) : D2D1::ColorF(1, 1, 1, 0.03f));
     StrokeRoundRect(dc, dz, 14.0f, hovDz ? kIceBlue : D2D1::ColorF(1, 1, 1, 0.16f), 1.2f);
     DrawTextStr(dc, Tr(L"Drop a video, audio, link or subtitle here", L"Glissez une vidéo, audio, lien ou sous-titres ici"),
@@ -1497,45 +1901,13 @@ void MainWindow::DrawAudioRadioView(ID2D1DeviceContext* dc, float w, float h) {
 
     const bool isLive = m_media.IsLiveStream();
     const float cx = w * 0.5f;
-    const float baseY = h - 168.0f;
-    const float maxBarH = std::clamp(h * 0.14f, 68.0f, 104.0f);
-    const float metaBottomY = baseY - maxBarH - 36.0f;
+    const float topSafe = m_compactMode ? 44.0f : 56.0f;
+    const float bottomSafe = m_compactMode ? 24.0f : 114.0f;
+    const float usableH = std::max(90.0f, h - topSafe - bottomSafe);
+    const bool compactLayout = (usableH < 340.0f || w < 640.0f);
 
-    const float artSz = m_coverBitmap ? 148.0f : 108.0f;
-    const float artBottom = metaBottomY - 128.0f;
-    const float artTop = std::max(68.0f, artBottom - artSz);
-    const D2D1_RECT_F artR = D2D1::RectF(cx - artSz * 0.5f, artTop, cx + artSz * 0.5f, artTop + artSz);
-
-    if (m_coverBitmap) {
-        m_brush->SetColor(Hex(0x38BDF8, 0.16f));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(artR.left - 10, artR.top - 10, artR.right + 10, artR.bottom + 10), 22.0f, 22.0f), m_brush.Get());
-        D2D1_SIZE_F bmpSz = m_coverBitmap->GetSize();
-        ComPtr<ID2D1BitmapBrush> bb;
-        if (SUCCEEDED(dc->CreateBitmapBrush(m_coverBitmap.Get(), &bb)) && bb) {
-            float sx = (artR.right - artR.left) / std::max(1.0f, bmpSz.width);
-            float sy = (artR.bottom - artR.top) / std::max(1.0f, bmpSz.height);
-            float sc = std::max(sx, sy);
-            float tx = artR.left + ((artR.right - artR.left) - bmpSz.width * sc) * 0.5f;
-            float ty = artR.top + ((artR.bottom - artR.top) - bmpSz.height * sc) * 0.5f;
-            bb->SetTransform(D2D1::Matrix3x2F::Scale(sc, sc) * D2D1::Matrix3x2F::Translation(tx, ty));
-            dc->FillRoundedRectangle(D2D1::RoundedRect(artR, 16.0f, 16.0f), bb.Get());
-        }
-        StrokeRoundRect(dc, artR, 16.0f, Hex(0xBAE6FD, 0.40f), 1.5f);
-    } else {
-        m_brush->SetColor(Hex(0x38BDF8, 0.11f));
-        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, artTop + artSz * 0.5f), artSz * 0.72f, artSz * 0.72f), m_brush.Get());
-        DrawObsidianLogo(dc, artR, true);
-    }
-
-    float y = artR.bottom + 18.0f;
     std::wstring badge = isLive ? Tr(L"LIVE · INTERNET RADIO", L"EN DIRECT · RADIO INTERNET")
                                 : (m_media.GetAudioCodecName().empty() ? Tr(L"AUDIO PLAYBACK", L"LECTURE AUDIO") : m_media.GetAudioCodecName());
-    D2D1_RECT_F br = D2D1::RectF(cx - 118, y, cx + 118, y + 24);
-    FillRoundRect(dc, br, 12.0f, Hex(0x38BDF8, 0.16f));
-    StrokeRoundRect(dc, br, 12.0f, Hex(0x38BDF8, 0.45f));
-    DrawTextStr(dc, badge, m_fmtMicro.Get(), br, kIceLight, DWRITE_TEXT_ALIGNMENT_CENTER);
-    y += 30.0f;
-
     std::wstring station = m_media.GetStationName();
     if (station.empty()) {
         for (const auto& f : m_favorites) {
@@ -1543,18 +1915,91 @@ void MainWindow::DrawAudioRadioView(ID2D1DeviceContext* dc, float w, float h) {
         }
     }
     if (station.empty()) station = BaseName(m_media.GetCurrentPath());
-    DrawTextStr(dc, station, m_fmtHero.Get(), D2D1::RectF(cx - 400, y, cx + 400, y + 38), kTextMain, DWRITE_TEXT_ALIGNMENT_CENTER);
-    y += 40.0f;
 
     std::wstring nowTitle = m_media.GetStreamTitle();
     if (nowTitle.empty()) nowTitle = isLive ? Tr(L"Receiving audio stream...", L"Réception du flux audio en cours...") : m_media.GetCurrentPath();
-    DrawTextStr(dc, nowTitle, m_fmtTitle.Get(), D2D1::RectF(cx - 400, y, cx + 400, y + 26), kIceLight, DWRITE_TEXT_ALIGNMENT_CENTER);
-    y += 28.0f;
-
     std::wstring codecInfo = m_media.GetAudioInfoText();
-    if (!codecInfo.empty()) {
-        DrawTextStr(dc, codecInfo, m_fmtMono.Get(), D2D1::RectF(cx - 300, y, cx + 300, y + 20), kTextDim, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+    const bool showCodec = !codecInfo.empty() && usableH >= 190.0f;
+    const float badgeH = 22.0f;
+    const float titleH = compactLayout ? 26.0f : 36.0f;
+    const float subH = compactLayout ? 20.0f : 24.0f;
+    const float codecH = showCodec ? 18.0f : 0.0f;
+    const float metaGap = compactLayout ? 4.0f : 6.0f;
+    const float metaH = badgeH + metaGap + titleH + metaGap + subH + (showCodec ? (metaGap + codecH) : 0.0f);
+
+    const float gap = std::clamp(usableH * 0.04f, 8.0f, 18.0f);
+    const float peakHeadroom = 8.0f;
+    float maxBarH = std::clamp(usableH * 0.22f, 34.0f, 98.0f);
+    float reflH = maxBarH * 0.38f + 4.0f;
+    float specZoneH = peakHeadroom + maxBarH + reflH;
+
+    // Ensure spectrum + metadata never exceed usableH even in tiny compact windows
+    if (metaH + gap + specZoneH > usableH) {
+        float availSpec = std::max(44.0f, usableH - metaH - gap);
+        maxBarH = std::max(24.0f, (availSpec - peakHeadroom - 4.0f) / 1.38f);
+        reflH = maxBarH * 0.38f + 4.0f;
+        specZoneH = peakHeadroom + maxBarH + reflH;
     }
+
+    const float availArtH = usableH - metaH - specZoneH - 2.0f * gap;
+    const bool showArt = (availArtH >= 48.0f);
+    const float maxArtSz = m_coverBitmap ? 156.0f : 112.0f;
+    const float artSz = showArt ? std::clamp(availArtH, 48.0f, maxArtSz) : 0.0f;
+
+    const float totalContentH = (showArt ? (artSz + gap) : 0.0f) + metaH + gap + specZoneH;
+    float y = topSafe + std::max(0.0f, (usableH - totalContentH) * 0.5f);
+
+    if (showArt) {
+        const D2D1_RECT_F artR = D2D1::RectF(cx - artSz * 0.5f, y, cx + artSz * 0.5f, y + artSz);
+        if (m_coverBitmap) {
+            float haloPad = std::min(10.0f, artSz * 0.07f);
+            m_brush->SetColor(Hex(0x38BDF8, 0.16f));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(artR.left - haloPad, artR.top - haloPad, artR.right + haloPad, artR.bottom + haloPad),
+                20.0f, 20.0f), m_brush.Get());
+            D2D1_SIZE_F bmpSz = m_coverBitmap->GetSize();
+            ComPtr<ID2D1BitmapBrush> bb;
+            if (SUCCEEDED(dc->CreateBitmapBrush(m_coverBitmap.Get(), &bb)) && bb) {
+                float sx = (artR.right - artR.left) / std::max(1.0f, bmpSz.width);
+                float sy = (artR.bottom - artR.top) / std::max(1.0f, bmpSz.height);
+                float sc = std::max(sx, sy);
+                float tx = artR.left + ((artR.right - artR.left) - bmpSz.width * sc) * 0.5f;
+                float ty = artR.top + ((artR.bottom - artR.top) - bmpSz.height * sc) * 0.5f;
+                bb->SetTransform(D2D1::Matrix3x2F::Scale(sc, sc) * D2D1::Matrix3x2F::Translation(tx, ty));
+                dc->FillRoundedRectangle(D2D1::RoundedRect(artR, 14.0f, 14.0f), bb.Get());
+            }
+            StrokeRoundRect(dc, artR, 14.0f, Hex(0xBAE6FD, 0.40f), 1.5f);
+        } else {
+            DrawObsidianLogo(dc, artR, true);
+        }
+        y += artSz + gap;
+    }
+
+    const float textHalfW = std::max(100.0f, std::min(400.0f, w * 0.5f - 24.0f));
+    const float badgeHalfW = std::min(118.0f, textHalfW);
+    D2D1_RECT_F br = D2D1::RectF(cx - badgeHalfW, y, cx + badgeHalfW, y + badgeH);
+    FillRoundRect(dc, br, 11.0f, Hex(0x38BDF8, 0.16f));
+    StrokeRoundRect(dc, br, 11.0f, Hex(0x38BDF8, 0.45f));
+    DrawTextStr(dc, badge, m_fmtMicro.Get(), br, kIceLight, DWRITE_TEXT_ALIGNMENT_CENTER);
+    y += badgeH + metaGap;
+
+    DrawTextStr(dc, station, compactLayout ? m_fmtTitle.Get() : m_fmtHero.Get(),
+        D2D1::RectF(cx - textHalfW, y, cx + textHalfW, y + titleH), kTextMain, DWRITE_TEXT_ALIGNMENT_CENTER);
+    y += titleH + metaGap;
+
+    DrawTextStr(dc, nowTitle, compactLayout ? m_fmtSmall.Get() : m_fmtTitle.Get(),
+        D2D1::RectF(cx - textHalfW, y, cx + textHalfW, y + subH), kIceLight, DWRITE_TEXT_ALIGNMENT_CENTER);
+    y += subH;
+
+    if (showCodec) {
+        y += metaGap;
+        DrawTextStr(dc, codecInfo, m_fmtMono.Get(),
+            D2D1::RectF(cx - textHalfW, y, cx + textHalfW, y + codecH), kTextDim, DWRITE_TEXT_ALIGNMENT_CENTER);
+        y += codecH;
+    }
+
+    const float baseY = std::min(h - bottomSafe - reflH, y + gap + peakHeadroom + maxBarH);
 
     constexpr int kBands = 48;
     float spec[kBands] = {};
@@ -1564,14 +2009,18 @@ void MainWindow::DrawAudioRadioView(ID2D1DeviceContext* dc, float w, float h) {
     const float dt = (m_lastSpecUpdateSec > 0.0) ? (float)std::clamp(now - m_lastSpecUpdateSec, 0.0, 0.1) : 0.016f;
     m_lastSpecUpdateSec = now;
 
-    const float totalW = std::min(780.0f, w - 120.0f);
-    const float gap = 4.0f;
-    const float barW = std::max(4.0f, (totalW - gap * (kBands - 1)) / (float)kBands);
-    const float realTotalW = barW * kBands + gap * (kBands - 1);
+    const float maxSpecW = std::max(140.0f, std::min(780.0f, w - 64.0f));
+    const float specGap = (maxSpecW < 340.0f) ? 2.0f : 4.0f;
+    int drawBands = kBands;
+    while (drawBands > 16 && (maxSpecW - specGap * (drawBands - 1)) / (float)drawBands < 3.0f) {
+        drawBands -= 8;
+    }
+    const float barW = std::max(2.5f, (maxSpecW - specGap * (drawBands - 1)) / (float)drawBands);
+    const float realTotalW = barW * drawBands + specGap * (drawBands - 1);
     const float ox = cx - realTotalW * 0.5f;
 
     m_brush->SetColor(Hex(0xBAE6FD, 0.18f));
-    dc->DrawLine(D2D1::Point2F(ox - 12.0f, baseY + 1.0f), D2D1::Point2F(ox + realTotalW + 12.0f, baseY + 1.0f), m_brush.Get(), 1.0f);
+    dc->DrawLine(D2D1::Point2F(ox - 10.0f, baseY + 1.0f), D2D1::Point2F(ox + realTotalW + 10.0f, baseY + 1.0f), m_brush.Get(), 1.0f);
 
     D2D1_GRADIENT_STOP barStops[2] = { { 0.0f, Hex(0xBAE6FD, 0.96f) }, { 1.0f, Hex(0x0284C7, 0.90f) } };
     ComPtr<ID2D1GradientStopCollection> barGsc;
@@ -1587,12 +2036,16 @@ void MainWindow::DrawAudioRadioView(ID2D1DeviceContext* dc, float w, float h) {
         dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, baseY + 3.0f), D2D1::Point2F(0, baseY + 3.0f + maxBarH * 0.42f)), refGsc.Get(), &refBrush);
     }
 
-    for (int i = 0; i < kBands; ++i) {
-        const float lvl = std::clamp(spec[i], 0.0f, 1.0f);
-        if (lvl >= m_specPeaks[i]) m_specPeaks[i] = lvl;
-        else m_specPeaks[i] = std::max(lvl, m_specPeaks[i] - dt * 0.46f);
+    for (int i = 0; i < drawBands; ++i) {
+        int b0 = (i * kBands) / drawBands;
+        int b1 = std::max(b0 + 1, ((i + 1) * kBands) / drawBands);
+        float sum = 0.0f;
+        for (int b = b0; b < b1; ++b) sum += std::clamp(spec[b], 0.0f, 1.0f);
+        const float lvl = sum / (float)(b1 - b0);
+        if (lvl >= m_specPeaks[b0]) m_specPeaks[b0] = lvl;
+        else m_specPeaks[b0] = std::max(lvl, m_specPeaks[b0] - dt * 0.46f);
 
-        const float x = ox + (float)i * (barW + gap);
+        const float x = ox + (float)i * (barW + specGap);
         const float bh = std::max(3.0f, lvl * maxBarH);
         const D2D1_RECT_F mainR = D2D1::RectF(x, baseY - bh, x + barW, baseY);
         if (barBrush) dc->FillRoundedRectangle(D2D1::RoundedRect(mainR, 2.0f, 2.0f), barBrush.Get());
@@ -1603,8 +2056,8 @@ void MainWindow::DrawAudioRadioView(ID2D1DeviceContext* dc, float w, float h) {
         if (refBrush) dc->FillRoundedRectangle(D2D1::RoundedRect(reflR, 1.5f, 1.5f), refBrush.Get());
         else FillRoundRect(dc, reflR, 1.5f, Hex(0x38BDF8, 0.16f));
 
-        if (m_specPeaks[i] > 0.03f) {
-            const float peakY = baseY - m_specPeaks[i] * maxBarH - 4.0f;
+        if (m_specPeaks[b0] > 0.03f) {
+            const float peakY = baseY - m_specPeaks[b0] * maxBarH - 4.0f;
             m_brush->SetColor(Hex(0xE0F2FE, 0.92f));
             dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, peakY - 2.5f, x + barW, peakY), 1.0f, 1.0f), m_brush.Get());
         }
@@ -1726,7 +2179,10 @@ void MainWindow::DrawTransportBar(ID2D1DeviceContext* dc, float w, float h, floa
         }
     }
 
-    float cy = bar.top + 54.0f, lx = bar.left + 16.0f;
+    float cy = bar.top + 54.0f;
+    const bool tightBar = (w < 560.0f);
+    const float btnGap = tightBar ? 3.0f : 6.0f;
+    float lx = bar.left + (tightBar ? 12.0f : 16.0f);
     auto drawTri = [&](float cx, float cy2, float sz, bool right, D2D1_COLOR_F col) {
         ComPtr<ID2D1Factory> fac; dc->GetFactory(&fac);
         ComPtr<ID2D1PathGeometry> geo; if (FAILED(fac->CreatePathGeometry(&geo))) return;
@@ -1743,27 +2199,22 @@ void MainWindow::DrawTransportBar(ID2D1DeviceContext* dc, float w, float h, floa
         sink->EndFigure(D2D1_FIGURE_END_CLOSED); sink->Close();
         m_brush->SetColor(col); dc->FillGeometry(geo.Get(), m_brush.Get());
     };
-    auto iconBtn = [&](int id, const wchar_t* sym, float bw = 36.0f) {
-        D2D1_RECT_F br = D2D1::RectF(lx, cy - 16, lx + bw, cy + 16);
-        m_hits.push_back({ br, id });
-        if (m_hoverHit == id) FillRoundRect(dc, br, 8.0f, D2D1::ColorF(1, 1, 1, 0.10f * alpha));
-        DrawTextStr(dc, sym, m_fmtSmall.Get(), br, D2D1::ColorF(0.92f, 0.95f, 0.99f, 0.88f * alpha), DWRITE_TEXT_ALIGNMENT_CENTER);
-        lx += bw + 4.0f;
-    };
 
     {
         D2D1_RECT_F br = D2D1::RectF(lx, cy - 16, lx + 34, cy + 16);
         m_hits.push_back({ br, HIT_BAR_PREV });
+        DrawButtonGlow(dc, br, 8.0f, GetHoverGlow(HIT_BAR_PREV), alpha);
         if (m_hoverHit == HIT_BAR_PREV) FillRoundRect(dc, br, 8.0f, D2D1::ColorF(1, 1, 1, 0.10f * alpha));
         float bx = lx + 17.0f;
         m_brush->SetColor(D2D1::ColorF(0.92f, 0.95f, 0.99f, 0.88f * alpha));
         dc->FillRectangle(D2D1::RectF(bx - 6.5f, cy - 6.0f, bx - 4.5f, cy + 6.0f), m_brush.Get());
         drawTri(bx + 1.5f, cy, 8.5f, false, D2D1::ColorF(0.92f, 0.95f, 0.99f, 0.88f * alpha));
-        lx += 38.0f;
+        lx += 34.0f + btnGap;
     }
-    D2D1_RECT_F playR = D2D1::RectF(lx + 2, cy - 19, lx + 40, cy + 19);
+    D2D1_RECT_F playR = D2D1::RectF(lx + 1, cy - 19, lx + 39, cy + 19);
     m_hits.push_back({ playR, HIT_BAR_PLAY });
-    float pcx = lx + 21.0f;
+    float pcx = lx + 20.0f;
+    DrawCircleGlow(dc, pcx, cy, 19.0f, GetHoverGlow(HIT_BAR_PLAY), alpha);
     m_brush->SetColor(Hex(0x38BDF8, (m_hoverHit == HIT_BAR_PLAY ? 1.0f : 0.94f) * alpha));
     dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(pcx, cy), 19.0f, 19.0f), m_brush.Get());
     if (m_media.IsPlaying()) {
@@ -1771,25 +2222,23 @@ void MainWindow::DrawTransportBar(ID2D1DeviceContext* dc, float w, float h, floa
         dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(pcx - 5.5f, cy - 6.5f, pcx - 1.5f, cy + 6.5f), 1.0f, 1.0f), m_brush.Get());
         dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(pcx + 1.5f, cy - 6.5f, pcx + 5.5f, cy + 6.5f), 1.0f, 1.0f), m_brush.Get());
     } else drawTri(pcx + 1.0f, cy, 10.5f, true, Hex(0x06080C, alpha));
-    lx += 46.0f;
+    lx += 40.0f + btnGap;
     {
         D2D1_RECT_F br = D2D1::RectF(lx, cy - 16, lx + 34, cy + 16);
         m_hits.push_back({ br, HIT_BAR_NEXT });
+        DrawButtonGlow(dc, br, 8.0f, GetHoverGlow(HIT_BAR_NEXT), alpha);
         if (m_hoverHit == HIT_BAR_NEXT) FillRoundRect(dc, br, 8.0f, D2D1::ColorF(1, 1, 1, 0.10f * alpha));
         float bx = lx + 17.0f;
         drawTri(bx - 1.5f, cy, 8.5f, true, D2D1::ColorF(0.92f, 0.95f, 0.99f, 0.88f * alpha));
         m_brush->SetColor(D2D1::ColorF(0.92f, 0.95f, 0.99f, 0.88f * alpha));
         dc->FillRectangle(D2D1::RectF(bx + 4.5f, cy - 6.0f, bx + 6.5f, cy + 6.0f), m_brush.Get());
-        lx += 38.0f;
-    }
-    if (!isLive) {
-        iconBtn(HIT_BAR_BACK5, L"-5s");
-        iconBtn(HIT_BAR_FWD5,  L"+5s");
+        lx += 34.0f + btnGap;
     }
 
     {
         D2D1_RECT_F br = D2D1::RectF(lx, cy - 16, lx + 32, cy + 16);
         m_hits.push_back({ br, HIT_BAR_MUTE });
+        DrawButtonGlow(dc, br, 8.0f, GetHoverGlow(HIT_BAR_MUTE), alpha);
         if (m_hoverHit == HIT_BAR_MUTE) FillRoundRect(dc, br, 8.0f, D2D1::ColorF(1, 1, 1, 0.10f * alpha));
         float sx = lx + 14.0f;
         m_brush->SetColor(D2D1::ColorF(0.92f, 0.95f, 0.99f, 0.88f * alpha));
@@ -1815,20 +2264,16 @@ void MainWindow::DrawTransportBar(ID2D1DeviceContext* dc, float w, float h, floa
             dc->DrawLine(D2D1::Point2F(sx + 5.0f, cy - 3.0f), D2D1::Point2F(sx + 5.0f, cy + 3.0f), m_brush.Get(), 1.4f);
             if (m_settings.volume > 40) dc->DrawLine(D2D1::Point2F(sx + 8.0f, cy - 5.5f), D2D1::Point2F(sx + 8.0f, cy + 5.5f), m_brush.Get(), 1.4f);
         }
-        lx += 36.0f;
+        lx += 32.0f + btnGap;
     }
-    D2D1_RECT_F volHit = D2D1::RectF(lx + 2, cy - 12, lx + 94, cy + 12);
-    m_hits.push_back({ volHit, HIT_BAR_VOL });
-    float vr = m_settings.muted ? 0.0f : (float)m_settings.volume / 100.0f;
-    FillRoundRect(dc, D2D1::RectF(volHit.left, cy - 2, volHit.right, cy + 2), 2.0f, D2D1::ColorF(1, 1, 1, 0.22f * alpha));
-    FillRoundRect(dc, D2D1::RectF(volHit.left, cy - 2, volHit.left + 92.0f * vr, cy + 2), 2.0f, Hex(0xE2E8F0, alpha));
-    m_brush->SetColor(Hex(0xFFFFFF, alpha));
-    dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(volHit.left + 92.0f * vr, cy), 5.0f, 5.0f), m_brush.Get());
 
-    float rx = bar.right - 16.0f;
+    // Pre-calculate right-side buttons first so the volume slider adapts cleanly without ever colliding
+    float rx = bar.right - (tightBar ? 12.0f : 16.0f);
+    const float rGap = tightBar ? 4.0f : 6.0f;
     {
         D2D1_RECT_F br = D2D1::RectF(rx - 34.0f, cy - 15, rx, cy + 15);
         m_hits.push_back({ br, HIT_BAR_FS });
+        DrawButtonGlow(dc, br, 8.0f, GetHoverGlow(HIT_BAR_FS), alpha);
         FillRoundRect(dc, br, 8.0f, D2D1::ColorF(1, 1, 1, (m_hoverHit == HIT_BAR_FS ? 0.14f : 0.05f) * alpha));
         StrokeRoundRect(dc, br, 8.0f, D2D1::ColorF(1, 1, 1, 0.10f * alpha));
         float fx = (br.left + br.right) * 0.5f, fy = (br.top + br.bottom) * 0.5f;
@@ -1841,11 +2286,12 @@ void MainWindow::DrawTransportBar(ID2D1DeviceContext* dc, float w, float h, floa
         dc->DrawLine(D2D1::Point2F(fx - 6, fy + 6), D2D1::Point2F(fx - 6, fy + 2), m_brush.Get(), 1.4f);
         dc->DrawLine(D2D1::Point2F(fx + 6, fy + 6), D2D1::Point2F(fx + 2, fy + 6), m_brush.Get(), 1.4f);
         dc->DrawLine(D2D1::Point2F(fx + 6, fy + 6), D2D1::Point2F(fx + 6, fy + 2), m_brush.Get(), 1.4f);
-        rx -= 40.0f;
+        rx -= 34.0f + rGap;
     }
     {
         D2D1_RECT_F br = D2D1::RectF(rx - 34.0f, cy - 15, rx, cy + 15);
         m_hits.push_back({ br, HIT_BAR_COMPACT });
+        DrawButtonGlow(dc, br, 8.0f, GetHoverGlow(HIT_BAR_COMPACT), alpha);
         FillRoundRect(dc, br, 8.0f, D2D1::ColorF(1, 1, 1, (m_hoverHit == HIT_BAR_COMPACT ? 0.14f : 0.05f) * alpha));
         StrokeRoundRect(dc, br, 8.0f, D2D1::ColorF(1, 1, 1, 0.10f * alpha));
         float mx = (br.left + br.right) * 0.5f, my = (br.top + br.bottom) * 0.5f;
@@ -1853,11 +2299,12 @@ void MainWindow::DrawTransportBar(ID2D1DeviceContext* dc, float w, float h, floa
         dc->DrawRectangle(D2D1::RectF(mx - 6.5f, my - 4.5f, mx + 6.5f, my + 4.5f), m_brush.Get(), 1.3f);
         m_brush->SetColor(Hex(0x38BDF8, alpha));
         dc->FillRectangle(D2D1::RectF(mx + 0.5f, my - 0.5f, mx + 4.8f, my + 2.8f), m_brush.Get());
-        rx -= 40.0f;
+        rx -= 34.0f + rGap;
     }
     {
         D2D1_RECT_F br = D2D1::RectF(rx - 34.0f, cy - 15, rx, cy + 15);
         m_hits.push_back({ br, HIT_BAR_PLAYLIST });
+        DrawButtonGlow(dc, br, 8.0f, GetHoverGlow(HIT_BAR_PLAYLIST), alpha);
         FillRoundRect(dc, br, 8.0f, m_showPlaylist ? Hex(0x38BDF8, 0.18f * alpha) : D2D1::ColorF(1, 1, 1, (m_hoverHit == HIT_BAR_PLAYLIST ? 0.14f : 0.05f) * alpha));
         StrokeRoundRect(dc, br, 8.0f, m_showPlaylist ? Hex(0x38BDF8, 0.45f * alpha) : D2D1::ColorF(1, 1, 1, 0.10f * alpha));
         float px = (br.left + br.right) * 0.5f, py = (br.top + br.bottom) * 0.5f;
@@ -1865,35 +2312,41 @@ void MainWindow::DrawTransportBar(ID2D1DeviceContext* dc, float w, float h, floa
         dc->DrawLine(D2D1::Point2F(px - 6, py - 4), D2D1::Point2F(px + 6, py - 4), m_brush.Get(), 1.4f);
         dc->DrawLine(D2D1::Point2F(px - 6, py),     D2D1::Point2F(px + 6, py),     m_brush.Get(), 1.4f);
         dc->DrawLine(D2D1::Point2F(px - 6, py + 4), D2D1::Point2F(px + 3, py + 4), m_brush.Get(), 1.4f);
-        rx -= 40.0f;
+        rx -= 34.0f + rGap;
     }
     {
-        D2D1_RECT_F stR = D2D1::RectF(rx - 40.0f, cy - 15, rx, cy + 15);
+        float subW = tightBar ? 34.0f : 40.0f;
+        D2D1_RECT_F stR = D2D1::RectF(rx - subW, cy - 15, rx, cy + 15);
         m_hits.push_back({ stR, HIT_BAR_SUB });
         bool hi = m_showSubPopover || (m_settings.subtitlesEnabled && (m_subtitles.HasExternal() || !m_media.GetSubtitleTracks().empty()));
+        DrawButtonGlow(dc, stR, 8.0f, GetHoverGlow(HIT_BAR_SUB), alpha);
         FillRoundRect(dc, stR, 8.0f, hi ? Hex(0x38BDF8, 0.18f * alpha) : D2D1::ColorF(1, 1, 1, 0.05f * alpha));
         StrokeRoundRect(dc, stR, 8.0f, hi ? Hex(0x38BDF8, 0.45f * alpha) : D2D1::ColorF(1, 1, 1, 0.12f * alpha));
         DrawTextStr(dc, Tr(L"CC", L"ST"), m_fmtMicro.Get(), stR, hi ? Hex(0xBAE6FD, alpha) : kTextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
-        rx -= 46.0f;
+        rx -= subW + rGap;
     }
-    if (!isLive) {
-        wchar_t spdTxt[16]; swprintf_s(spdTxt, L"%.2g×", m_speed);
-        D2D1_RECT_F spR = D2D1::RectF(rx - 48.0f, cy - 15, rx, cy + 15);
-        m_hits.push_back({ spR, HIT_BAR_SPEED });
-        FillRoundRect(dc, spR, 8.0f, D2D1::ColorF(1, 1, 1, (m_hoverHit == HIT_BAR_SPEED ? 0.14f : 0.05f) * alpha));
-        StrokeRoundRect(dc, spR, 8.0f, D2D1::ColorF(1, 1, 1, 0.10f * alpha));
-        DrawTextStr(dc, spdTxt, m_fmtSmall.Get(), spR, D2D1::ColorF(0.92f, 0.95f, 0.99f, alpha), DWRITE_TEXT_ALIGNMENT_CENTER);
-        rx -= 54.0f;
+    {
+        float eqW = tightBar ? 34.0f : 40.0f;
+        D2D1_RECT_F eqR = D2D1::RectF(rx - eqW, cy - 15, rx, cy + 15);
+        m_hits.push_back({ eqR, HIT_BAR_EQ });
+        bool hi = m_showEqPopover || m_settings.eqEnabled;
+        DrawButtonGlow(dc, eqR, 8.0f, GetHoverGlow(HIT_BAR_EQ), alpha);
+        FillRoundRect(dc, eqR, 8.0f, hi ? Hex(0x38BDF8, 0.18f * alpha) : D2D1::ColorF(1, 1, 1, 0.05f * alpha));
+        StrokeRoundRect(dc, eqR, 8.0f, hi ? Hex(0x38BDF8, 0.45f * alpha) : D2D1::ColorF(1, 1, 1, 0.12f * alpha));
+        DrawTextStr(dc, L"EQ", m_fmtMicro.Get(), eqR, hi ? Hex(0xBAE6FD, alpha) : kTextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+        rx -= eqW + rGap;
     }
     if (m_media.HasVideo()) {
         ZActiveEngine ae = m_interpMgr.GetTelemetry().activeEngine;
         bool active = (ae == ZActiveEngine::Rife || ae == ZActiveEngine::Memc);
-        D2D1_RECT_F fpR = D2D1::RectF(rx - 66.0f, cy - 15, rx, cy + 15);
+        float fpsW = tightBar ? 54.0f : 66.0f;
+        D2D1_RECT_F fpR = D2D1::RectF(rx - fpsW, cy - 15, rx, cy + 15);
         m_hits.push_back({ fpR, HIT_BAR_FPS });
+        DrawButtonGlow(dc, fpR, 8.0f, GetHoverGlow(HIT_BAR_FPS), alpha);
         FillRoundRect(dc, fpR, 8.0f, (active || m_showPopover) ? Hex(0x38BDF8, 0.18f * alpha) : D2D1::ColorF(1, 1, 1, 0.05f * alpha));
         StrokeRoundRect(dc, fpR, 8.0f, (active || m_showPopover) ? Hex(0x38BDF8, 0.45f * alpha) : D2D1::ColorF(1, 1, 1, 0.12f * alpha));
         DrawTextStr(dc, InterpolationManager::EngineShortLabel(ae), m_fmtMicro.Get(), fpR, (active || m_showPopover) ? Hex(0xBAE6FD, alpha) : kTextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
-        rx -= 72.0f;
+        rx -= fpsW + rGap;
     }
     if (!m_currentWebUrl.empty()) {
         bool dlNow = m_dlActive.load();
@@ -1901,11 +2354,27 @@ void MainWindow::DrawTransportBar(ID2D1DeviceContext* dc, float w, float h, floa
         wchar_t dlTxt[32];
         if (dlNow && pct >= 0) swprintf_s(dlTxt, L"DL %d%%", pct);
         else swprintf_s(dlTxt, L"↓ DL");
-        D2D1_RECT_F dlR = D2D1::RectF(rx - 58.0f, cy - 15, rx, cy + 15);
+        float dlW = tightBar ? 48.0f : 58.0f;
+        D2D1_RECT_F dlR = D2D1::RectF(rx - dlW, cy - 15, rx, cy + 15);
         m_hits.push_back({ dlR, HIT_BAR_DOWNLOAD });
+        DrawButtonGlow(dc, dlR, 8.0f, GetHoverGlow(HIT_BAR_DOWNLOAD), alpha);
         FillRoundRect(dc, dlR, 8.0f, (dlNow || m_hoverHit == HIT_BAR_DOWNLOAD) ? Hex(0x38BDF8, 0.24f * alpha) : Hex(0x38BDF8, 0.12f * alpha));
         StrokeRoundRect(dc, dlR, 8.0f, Hex(0x38BDF8, 0.45f * alpha));
         DrawTextStr(dc, dlTxt, m_fmtMicro.Get(), dlR, Hex(0xBAE6FD, alpha), DWRITE_TEXT_ALIGNMENT_CENTER);
+        rx -= dlW + rGap;
+    }
+
+    // Adaptive volume slider: shrinks cleanly on narrow vertical windows and never overlaps right buttons
+    float availVolW = rx - (lx + 10.0f);
+    if (availVolW >= 34.0f) {
+        float volW = std::min(92.0f, availVolW);
+        D2D1_RECT_F volHit = D2D1::RectF(lx + 2.0f, cy - 12.0f, lx + 2.0f + volW, cy + 12.0f);
+        m_hits.push_back({ volHit, HIT_BAR_VOL });
+        float vr = m_settings.muted ? 0.0f : (float)m_settings.volume / 100.0f;
+        FillRoundRect(dc, D2D1::RectF(volHit.left, cy - 2.0f, volHit.right, cy + 2.0f), 2.0f, D2D1::ColorF(1, 1, 1, 0.22f * alpha));
+        FillRoundRect(dc, D2D1::RectF(volHit.left, cy - 2.0f, volHit.left + volW * vr, cy + 2.0f), 2.0f, Hex(0xE2E8F0, alpha));
+        m_brush->SetColor(Hex(0xFFFFFF, alpha));
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(volHit.left + volW * vr, cy), 5.0f, 5.0f), m_brush.Get());
     }
 }
 
@@ -1957,6 +2426,7 @@ void MainWindow::DrawFpsPopover(ID2D1DeviceContext* dc, float w, float h) {
         D2D1_RECT_F br = D2D1::RectF(mbox.left + 4 + i * mw, mbox.top + 4, mbox.left + 4 + (i + 1) * mw, mbox.bottom - 4);
         m_hits.push_back({ br, pIds[i] });
         bool sel = (m_settings.interpPref == pVals[i]);
+        DrawButtonGlow(dc, br, 7.0f, GetHoverGlow(pIds[i]));
         if (sel) FillRoundRect(dc, br, 7.0f, Hex(0x38BDF8, 0.22f));
         DrawTextStr(dc, pLbls[i], m_fmtMicro.Get(), br, sel ? kIceLight : kTextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
@@ -1971,6 +2441,7 @@ void MainWindow::DrawFpsPopover(ID2D1DeviceContext* dc, float w, float h) {
         D2D1_RECT_F br = D2D1::RectF(pr.left + 16 + i * (tw + 6.0f), pr.top + 246, pr.left + 16 + i * (tw + 6.0f) + tw, pr.top + 276);
         m_hits.push_back({ br, tIds[i] });
         bool sel = (m_settings.targetFps == tVals[i]);
+        DrawButtonGlow(dc, br, 8.0f, GetHoverGlow(tIds[i]));
         FillRoundRect(dc, br, 8.0f, sel ? Hex(0x38BDF8, 0.20f) : D2D1::ColorF(1, 1, 1, 0.05f));
         StrokeRoundRect(dc, br, 8.0f, sel ? Hex(0x38BDF8, 0.45f) : D2D1::ColorF(1, 1, 1, 0.08f));
         DrawTextStr(dc, tLbls[i], m_fmtMono.Get(), br, sel ? kIceLight : kTextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -1979,6 +2450,126 @@ void MainWindow::DrawFpsPopover(ID2D1DeviceContext* dc, float w, float h) {
     wchar_t foot[128];
     swprintf_s(foot, Tr(L"%s  ·  Dropped: %llu", L"%s  ·  Perdues : %llu"), tel.reason.c_str(), (unsigned long long)tel.droppedFrames);
     DrawTextStr(dc, foot, m_fmtMicro.Get(), D2D1::RectF(pr.left + 16, pr.top + 280, pr.right - 16, pr.bottom - 4), kTextDim, DWRITE_TEXT_ALIGNMENT_CENTER);
+}
+
+void MainWindow::DrawEqPopover(ID2D1DeviceContext* dc, float w, float h) {
+    if (!m_showEqPopover) return;
+    float pw = std::min(430.0f, w - 24.0f);
+    float ph = 274.0f;
+    float right = std::min(w - 16.0f, w - 58.0f);
+    float left = std::clamp(right - pw, 12.0f, std::max(12.0f, w - pw - 12.0f));
+    float top = std::max(52.0f, h - ph - 108.0f);
+    D2D1_RECT_F pr = D2D1::RectF(left, top, left + pw, top + ph);
+    m_hits.push_back({ pr, HIT_UI_CONSUME });
+
+    FillRoundRect(dc, pr, 16.0f, Hex(0x0D111A, 0.96f));
+    StrokeRoundRect(dc, pr, 16.0f, Hex(0x38BDF8, 0.30f));
+
+    // Header: Title + ON/OFF + Reset
+    DrawTextStr(dc, Tr(L"10-Band Equalizer", L"Égaliseur 10 bandes"),
+        m_fmtTitle.Get(), D2D1::RectF(pr.left + 16, pr.top + 12, pr.right - 134, pr.top + 38), kIceBlue);
+
+    D2D1_RECT_F bTog = D2D1::RectF(pr.right - 128, pr.top + 13, pr.right - 74, pr.top + 37);
+    D2D1_RECT_F bRst = D2D1::RectF(pr.right - 68, pr.top + 13, pr.right - 14, pr.top + 37);
+    m_hits.push_back({ bTog, HIT_EQ_TOGGLE });
+    m_hits.push_back({ bRst, HIT_EQ_RESET });
+    DrawButtonGlow(dc, bTog, 7.0f, GetHoverGlow(HIT_EQ_TOGGLE));
+    FillRoundRect(dc, bTog, 7.0f, m_settings.eqEnabled ? Hex(0x38BDF8, 0.24f) : D2D1::ColorF(1, 1, 1, 0.06f));
+    StrokeRoundRect(dc, bTog, 7.0f, m_settings.eqEnabled ? Hex(0x38BDF8, 0.55f) : D2D1::ColorF(1, 1, 1, 0.12f));
+    DrawTextStr(dc, m_settings.eqEnabled ? L"ON" : L"OFF", m_fmtMicro.Get(), bTog,
+        m_settings.eqEnabled ? kIceLight : kTextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+    DrawButtonGlow(dc, bRst, 7.0f, GetHoverGlow(HIT_EQ_RESET));
+    FillRoundRect(dc, bRst, 7.0f, D2D1::ColorF(1, 1, 1, m_hoverHit == HIT_EQ_RESET ? 0.13f : 0.06f));
+    StrokeRoundRect(dc, bRst, 7.0f, D2D1::ColorF(1, 1, 1, 0.12f));
+    DrawTextStr(dc, Tr(L"Reset", L"RÀZ"), m_fmtMicro.Get(), bRst, kTextMain, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+    // Presets row
+    const wchar_t* pLbls[5] = {
+        Tr(L"Flat", L"Plat"),
+        Tr(L"Bass", L"Basses"),
+        Tr(L"Vocal", L"Voix"),
+        L"Rock",
+        Tr(L"Electro", L"Électro")
+    };
+    float pGap = 6.0f;
+    float pW = (pw - 32.0f - pGap * 4.0f) / 5.0f;
+    float pTop = pr.top + 46.0f;
+    for (int i = 0; i < 5; ++i) {
+        D2D1_RECT_F br = D2D1::RectF(pr.left + 16.0f + i * (pW + pGap), pTop, pr.left + 16.0f + i * (pW + pGap) + pW, pTop + 24.0f);
+        m_hits.push_back({ br, HIT_EQ_PRESET_BASE + i });
+        bool sel = (m_settings.eqPreset == i && (i == 0 || m_settings.eqEnabled));
+        DrawButtonGlow(dc, br, 6.0f, GetHoverGlow(HIT_EQ_PRESET_BASE + i));
+        FillRoundRect(dc, br, 6.0f, sel ? Hex(0x38BDF8, 0.22f) : D2D1::ColorF(1, 1, 1, 0.04f));
+        StrokeRoundRect(dc, br, 6.0f, sel ? Hex(0x38BDF8, 0.50f) : D2D1::ColorF(1, 1, 1, 0.09f));
+        DrawTextStr(dc, pLbls[i], m_fmtMicro.Get(), br, sel ? kIceLight : kTextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
+    // 10 vertical band sliders
+    static constexpr const wchar_t* kBandLabels[10] = {
+        L"31", L"62", L"125", L"250", L"500", L"1k", L"2k", L"4k", L"8k", L"16k"
+    };
+    const float trackTop = pr.top + 96.0f;
+    const float trackBot = pr.bottom - 36.0f;
+    const float trackMid = (trackTop + trackBot) * 0.5f;
+    const float trackH = trackBot - trackTop;
+
+    // dB scale labels on the left
+    DrawTextStr(dc, L"+12", m_fmtMicro.Get(), D2D1::RectF(pr.left + 6, trackTop - 8, pr.left + 34, trackTop + 8), kTextDim, DWRITE_TEXT_ALIGNMENT_TRAILING);
+    DrawTextStr(dc, L"0",   m_fmtMicro.Get(), D2D1::RectF(pr.left + 6, trackMid - 8, pr.left + 34, trackMid + 8), kTextDim, DWRITE_TEXT_ALIGNMENT_TRAILING);
+    DrawTextStr(dc, L"-12", m_fmtMicro.Get(), D2D1::RectF(pr.left + 6, trackBot - 8, pr.left + 34, trackBot + 8), kTextDim, DWRITE_TEXT_ALIGNMENT_TRAILING);
+
+    const float areaLeft = pr.left + 40.0f;
+    const float areaRight = pr.right - 14.0f;
+    const float colW = (areaRight - areaLeft) / 10.0f;
+
+    // Subtle 0 dB center reference line
+    m_brush->SetColor(D2D1::ColorF(1, 1, 1, 0.12f));
+    dc->DrawLine(D2D1::Point2F(areaLeft, trackMid), D2D1::Point2F(areaRight, trackMid), m_brush.Get(), 1.0f);
+
+    for (int i = 0; i < 10; ++i) {
+        float bx = areaLeft + ((float)i + 0.5f) * colW;
+        D2D1_RECT_F hitR = D2D1::RectF(bx - colW * 0.46f, trackTop - 8.0f, bx + colW * 0.46f, trackBot + 8.0f);
+        m_eqBandTracks[i] = D2D1::RectF(bx - 4.0f, trackTop, bx + 4.0f, trackBot);
+        m_hits.push_back({ hitR, HIT_EQ_BAND_BASE + i });
+
+        float db = std::clamp(m_settings.eqBands[i], -12.0f, 12.0f);
+        float norm = (12.0f - db) / 24.0f; // 0 = +12 dB (top), 1 = -12 dB (bottom)
+        float thumbY = trackTop + norm * trackH;
+        bool hot = (m_hoverHit == HIT_EQ_BAND_BASE + i || m_eqDragBand == i);
+
+        // Background track
+        FillRoundRect(dc, D2D1::RectF(bx - 2.0f, trackTop, bx + 2.0f, trackBot), 2.0f, D2D1::ColorF(1, 1, 1, 0.13f));
+
+        // Active fill from 0 dB to thumb
+        float y0 = std::min(trackMid, thumbY);
+        float y1 = std::max(trackMid, thumbY);
+        if (y1 - y0 > 0.5f) {
+            D2D1_COLOR_F fillCol = m_settings.eqEnabled ? Hex(0x38BDF8, hot ? 0.96f : 0.80f) : Hex(0x64748B, 0.55f);
+            FillRoundRect(dc, D2D1::RectF(bx - 2.2f, y0, bx + 2.2f, y1), 2.0f, fillCol);
+        }
+
+        // Thumb + subtle ice-blue hover glow
+        float g = hot ? 1.0f : GetHoverGlow(HIT_EQ_BAND_BASE + i);
+        if (g > 0.01f) DrawCircleGlow(dc, bx, thumbY, 5.5f, g, 0.85f);
+        m_brush->SetColor(m_settings.eqEnabled ? (hot ? Hex(0xFFFFFF) : kIceLight) : Hex(0x94A3B8));
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(bx, thumbY), hot ? 6.0f : 5.0f, hot ? 6.0f : 5.0f), m_brush.Get());
+
+        // Gain value readout above track when hovered/dragged or non-zero
+        if (hot || std::fabs(db) >= 0.4f) {
+            wchar_t vbuf[16];
+            if (std::fabs(db - std::round(db)) < 0.1f) swprintf_s(vbuf, L"%+.0f", db);
+            else swprintf_s(vbuf, L"%+.1f", db);
+            DrawTextStr(dc, vbuf, m_fmtMicro.Get(),
+                D2D1::RectF(bx - colW * 0.5f, trackTop - 22.0f, bx + colW * 0.5f, trackTop - 6.0f),
+                hot ? kIceLight : kTextDim, DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+
+        // Frequency label below track
+        DrawTextStr(dc, kBandLabels[i], m_fmtMicro.Get(),
+            D2D1::RectF(bx - colW * 0.52f, trackBot + 8.0f, bx + colW * 0.52f, pr.bottom - 8.0f),
+            hot ? kTextMain : kTextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
 }
 
 void MainWindow::DrawSubAudioPopover(ID2D1DeviceContext* dc, float w, float h) {
@@ -2011,10 +2602,12 @@ void MainWindow::DrawSubAudioPopover(ID2D1DeviceContext* dc, float w, float h) {
     D2D1_RECT_F bLoad = D2D1::RectF(pr.left + 170, y, pr.right - 16, y + 30);
     m_hits.push_back({ bTog, HIT_SUB_TOGGLE });
     m_hits.push_back({ bLoad, HIT_SUB_LOAD });
+    DrawButtonGlow(dc, bTog, 8.0f, GetHoverGlow(HIT_SUB_TOGGLE));
     FillRoundRect(dc, bTog, 8.0f, m_settings.subtitlesEnabled ? Hex(0x38BDF8, 0.22f) : D2D1::ColorF(1, 1, 1, 0.06f));
     StrokeRoundRect(dc, bTog, 8.0f, m_settings.subtitlesEnabled ? Hex(0x38BDF8, 0.45f) : D2D1::ColorF(1, 1, 1, 0.10f));
     DrawTextStr(dc, m_settings.subtitlesEnabled ? Tr(L"Subtitles: ON", L"Sous-titres : ON") : Tr(L"Subtitles: OFF", L"Sous-titres : OFF"),
         m_fmtMicro.Get(), bTog, m_settings.subtitlesEnabled ? kIceLight : kTextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+    DrawButtonGlow(dc, bLoad, 8.0f, GetHoverGlow(HIT_SUB_LOAD));
     FillRoundRect(dc, bLoad, 8.0f, D2D1::ColorF(1, 1, 1, 0.08f));
     DrawTextStr(dc, Tr(L"Load .srt/.lrc", L"Charger .srt/.lrc"), m_fmtMicro.Get(), bLoad, kTextMain, DWRITE_TEXT_ALIGNMENT_CENTER);
     y += 38.0f;
@@ -2024,6 +2617,7 @@ void MainWindow::DrawSubAudioPopover(ID2D1DeviceContext* dc, float w, float h) {
     auto miniBtn = [&](float x, const wchar_t* t, int id, float bw = 42.0f) {
         D2D1_RECT_F br = D2D1::RectF(x, y, x + bw, y + 26);
         m_hits.push_back({ br, id });
+        DrawButtonGlow(dc, br, 6.0f, GetHoverGlow(id));
         FillRoundRect(dc, br, 6.0f, D2D1::ColorF(1, 1, 1, 0.07f));
         DrawTextStr(dc, t, m_fmtMicro.Get(), br, kTextMain, DWRITE_TEXT_ALIGNMENT_CENTER);
     };
@@ -2141,8 +2735,10 @@ void MainWindow::DrawPlaylistDrawer(ID2D1DeviceContext* dc, float w, float h) {
     D2D1_RECT_F bLoop = D2D1::RectF(dr.left + 148, dr.bottom - 42, dr.right - 12, dr.bottom - 12);
     m_hits.push_back({ bAdd, HIT_PL_ADD });
     m_hits.push_back({ bLoop, HIT_PL_LOOP });
+    DrawButtonGlow(dc, bAdd, 8.0f, GetHoverGlow(HIT_PL_ADD));
     FillRoundRect(dc, bAdd, 8.0f, D2D1::ColorF(1, 1, 1, 0.08f));
     DrawTextStr(dc, Tr(L"+ Add", L"+ Ajouter"), m_fmtMicro.Get(), bAdd, kTextMain, DWRITE_TEXT_ALIGNMENT_CENTER);
+    DrawButtonGlow(dc, bLoop, 8.0f, GetHoverGlow(HIT_PL_LOOP));
     FillRoundRect(dc, bLoop, 8.0f, m_settings.loop ? Hex(0x38BDF8, 0.20f) : D2D1::ColorF(1, 1, 1, 0.08f));
     DrawTextStr(dc, m_settings.loop ? Tr(L"Loop: ON", L"Boucle : ON") : Tr(L"Loop: OFF", L"Boucle : OFF"), m_fmtMicro.Get(), bLoop,
         m_settings.loop ? kIceBlue : kTextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -2170,8 +2766,10 @@ void MainWindow::DrawFavoritesDrawer(ID2D1DeviceContext* dc, float w, float h) {
     D2D1_RECT_F bUrl = D2D1::RectF(dr.left + 156, dr.top + 48, dr.right - 12, dr.top + 78);
     m_hits.push_back({ bCur, HIT_FAV_ADD_CUR });
     m_hits.push_back({ bUrl, HIT_FAV_ADD_URL });
+    DrawButtonGlow(dc, bCur, 8.0f, GetHoverGlow(HIT_FAV_ADD_CUR));
     FillRoundRect(dc, bCur, 8.0f, D2D1::ColorF(1, 1, 1, m_media.IsOpen() ? 0.10f : 0.04f));
     DrawTextStr(dc, Tr(L"+ Add current", L"+ Ajouter actuel"), m_fmtMicro.Get(), bCur, m_media.IsOpen() ? kTextMain : kTextDim, DWRITE_TEXT_ALIGNMENT_CENTER);
+    DrawButtonGlow(dc, bUrl, 8.0f, GetHoverGlow(HIT_FAV_ADD_URL));
     FillRoundRect(dc, bUrl, 8.0f, Hex(0x38BDF8, 0.20f));
     StrokeRoundRect(dc, bUrl, 8.0f, Hex(0x38BDF8, 0.42f));
     DrawTextStr(dc, Tr(L"+ Radio URL", L"+ URL Radio"), m_fmtMicro.Get(), bUrl, kIceLight, DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -2216,10 +2814,25 @@ void MainWindow::DrawSettingsModal(ID2D1DeviceContext* dc, float w, float h) {
     FillRoundRect(dc, D2D1::RectF(0, 0, w, h), 0.0f, Hex(0x04060A, 0.68f));
     float mw = std::min(800.0f, w - 48.0f);
     float mh = std::min(600.0f, h - 48.0f);
-    D2D1_RECT_F mr = D2D1::RectF((w - mw) * 0.5f, (h - mh) * 0.5f, (w + mw) * 0.5f, (h + mh) * 0.5f);
+    float baseX = (w - mw) * 0.5f;
+    float baseY = (h - mh) * 0.5f;
+    float minX = 12.0f, maxX = std::max(12.0f, w - mw - 12.0f);
+    float minY = 12.0f, maxY = std::max(12.0f, h - mh - 12.0f);
+    float left = std::clamp(baseX + m_settingsOffX, minX, maxX);
+    float top  = std::clamp(baseY + m_settingsOffY, minY, maxY);
+    m_settingsOffX = left - baseX;
+    m_settingsOffY = top - baseY;
+    D2D1_RECT_F mr = D2D1::RectF(left, top, left + mw, top + mh);
     m_hits.push_back({ mr, HIT_UI_CONSUME });
+    D2D1_RECT_F dragHdr = D2D1::RectF(mr.left, mr.top, mr.right - 52.0f, mr.top + 56.0f);
+    m_hits.push_back({ dragHdr, HIT_SET_DRAG });
     FillRoundRect(dc, mr, 18.0f, Hex(0x0D111A, 0.98f));
     StrokeRoundRect(dc, mr, 18.0f, Hex(0x38BDF8, 0.30f));
+
+    // Subtle drag handle pill
+    float gcx = (mr.left + mr.right) * 0.5f;
+    FillRoundRect(dc, D2D1::RectF(gcx - 20.0f, mr.top + 6.0f, gcx + 20.0f, mr.top + 9.5f), 2.0f,
+        (m_hoverHit == HIT_SET_DRAG || m_modalDragTarget == 1) ? Hex(0x38BDF8, 0.55f) : D2D1::ColorF(1, 1, 1, 0.16f));
 
     // Centered ice-blue title only (no ZPlayer, no version)
     DrawTextStr(dc, Tr(L"Settings", L"Paramètres"), m_fmtHero.Get(),
@@ -2245,6 +2858,7 @@ void MainWindow::DrawSettingsModal(ID2D1DeviceContext* dc, float w, float h) {
         D2D1_RECT_F tr = D2D1::RectF(mr.left + 24 + i * (tw + 8.0f), mr.top + 62, mr.left + 24 + i * (tw + 8.0f) + tw, mr.top + 96);
         m_hits.push_back({ tr, tabIds[i] });
         bool sel = (m_settingsTab == i);
+        DrawButtonGlow(dc, tr, 9.0f, GetHoverGlow(tabIds[i]));
         FillRoundRect(dc, tr, 9.0f, sel ? Hex(0x38BDF8, 0.22f) : D2D1::ColorF(1, 1, 1, 0.04f));
         StrokeRoundRect(dc, tr, 9.0f, sel ? Hex(0x38BDF8, 0.50f) : D2D1::ColorF(1, 1, 1, 0.08f));
         DrawTextStr(dc, tabLbls[i], m_fmtSmall.Get(), tr, sel ? kIceLight : kTextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -2256,6 +2870,7 @@ void MainWindow::DrawSettingsModal(ID2D1DeviceContext* dc, float w, float h) {
     auto drawBtn = [&](const D2D1_RECT_F& r, const std::wstring& txt, int id, bool accent = false) {
         m_hits.push_back({ r, id });
         bool hv = (m_hoverHit == id);
+        DrawButtonGlow(dc, r, 8.0f, GetHoverGlow(id));
         FillRoundRect(dc, r, 8.0f, accent ? Hex(0x38BDF8, hv ? 0.30f : 0.20f) : D2D1::ColorF(1, 1, 1, hv ? 0.12f : 0.06f));
         StrokeRoundRect(dc, r, 8.0f, accent ? Hex(0x38BDF8, 0.55f) : D2D1::ColorF(1, 1, 1, 0.12f));
         DrawTextStr(dc, txt, m_fmtSmall.Get(), r, accent ? kIceLight : kTextMain, DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -2366,19 +2981,24 @@ void MainWindow::DrawSettingsModal(ID2D1DeviceContext* dc, float w, float h) {
         m_brush->SetColor(D2D1::ColorF(1, 1, 1, 0.10f));
         dc->DrawLine(D2D1::Point2F(lx, sepY), D2D1::Point2F(rx, sepY), m_brush.Get(), 1.0f);
 
-        float halfW = (rx - lx - 24.0f) * 0.5f;
-        DrawTextStr(dc, Tr(L"Language", L"Langue"), m_fmtTitle.Get(), D2D1::RectF(lx, bottomTitleTop, lx + halfW, bottomTitleTop + 20), kTextMain, DWRITE_TEXT_ALIGNMENT_CENTER);
-        DrawTextStr(dc, Tr(L"Playback Behavior", L"Comportement de lecture"), m_fmtTitle.Get(), D2D1::RectF(lx + halfW + 24, bottomTitleTop, rx, bottomTitleTop + 20), kTextMain, DWRITE_TEXT_ALIGNMENT_CENTER);
+        float langW = (rx - lx - 20.0f) * 0.32f;
+        float behX = lx + langW + 20.0f;
+        float behW = rx - behX;
+        DrawTextStr(dc, Tr(L"Language", L"Langue"), m_fmtTitle.Get(), D2D1::RectF(lx, bottomTitleTop, lx + langW, bottomTitleTop + 20), kTextMain, DWRITE_TEXT_ALIGNMENT_CENTER);
+        DrawTextStr(dc, Tr(L"Playback & Close Behavior", L"Comportement & Fermeture"), m_fmtTitle.Get(), D2D1::RectF(behX, bottomTitleTop, rx, bottomTitleTop + 20), kTextMain, DWRITE_TEXT_ALIGNMENT_CENTER);
 
-        float lw = (halfW - 8.0f) * 0.5f;
+        float lw = (langW - 6.0f) * 0.5f;
         drawBtn(D2D1::RectF(lx, bottomBtnTop, lx + lw, bottomBtnBottom), L"English", HIT_SET_LANG_EN, !IsFr());
-        drawBtn(D2D1::RectF(lx + lw + 8, bottomBtnTop, lx + halfW, bottomBtnBottom), L"Français", HIT_SET_LANG_FR, IsFr());
+        drawBtn(D2D1::RectF(lx + lw + 6, bottomBtnTop, lx + langW, bottomBtnBottom), L"Français", HIT_SET_LANG_FR, IsFr());
 
-        float pbX = lx + halfW + 24.0f;
-        float tw3 = (halfW - 12.0f) / 3.0f;
-        drawBtn(D2D1::RectF(pbX, bottomBtnTop, pbX + tw3, bottomBtnBottom), m_settings.loop ? Tr(L"Loop: ON", L"Boucle : ON") : Tr(L"Loop: OFF", L"Boucle : OFF"), HIT_SET_TOG_LOOP, m_settings.loop);
-        drawBtn(D2D1::RectF(pbX + tw3 + 6, bottomBtnTop, pbX + tw3 * 2 + 6, bottomBtnBottom), m_settings.onTop ? Tr(L"On Top: ON", L"1er plan : ON") : Tr(L"On Top: OFF", L"1er plan : OFF"), HIT_SET_TOG_ONTOP, m_settings.onTop);
-        drawBtn(D2D1::RectF(pbX + tw3 * 2 + 12, bottomBtnTop, rx, bottomBtnBottom), m_settings.startFullscreen ? Tr(L"Full: ON", L"Plein : ON") : Tr(L"Full: OFF", L"Plein : OFF"), HIT_SET_TOG_STARTFS, m_settings.startFullscreen);
+        float tw4 = (behW - 18.0f) / 4.0f;
+        drawBtn(D2D1::RectF(behX, bottomBtnTop, behX + tw4, bottomBtnBottom), m_settings.loop ? Tr(L"Loop: ON", L"Boucle : ON") : Tr(L"Loop: OFF", L"Boucle : OFF"), HIT_SET_TOG_LOOP, m_settings.loop);
+        drawBtn(D2D1::RectF(behX + tw4 + 6, bottomBtnTop, behX + tw4 * 2 + 6, bottomBtnBottom), m_settings.onTop ? Tr(L"On Top: ON", L"1er plan : ON") : Tr(L"On Top: OFF", L"1er plan : OFF"), HIT_SET_TOG_ONTOP, m_settings.onTop);
+        drawBtn(D2D1::RectF(behX + tw4 * 2 + 12, bottomBtnTop, behX + tw4 * 3 + 12, bottomBtnBottom), m_settings.startFullscreen ? Tr(L"Full: ON", L"Plein : ON") : Tr(L"Full: OFF", L"Plein : OFF"), HIT_SET_TOG_STARTFS, m_settings.startFullscreen);
+        const wchar_t* closeLbl = (m_settings.closeAction == 1)
+            ? Tr(L"Close: Tray", L"Croix : Notif.")
+            : (m_settings.closeAction == 2 ? Tr(L"Close: Exit", L"Croix : Quitter") : Tr(L"Close: Ask", L"Croix : Dem."));
+        drawBtn(D2D1::RectF(behX + tw4 * 3 + 18, bottomBtnTop, rx, bottomBtnBottom), closeLbl, HIT_SET_CLOSE_ACTION, m_settings.closeAction == 1);
 
     } else if (m_settingsTab == 1) {
         DrawTextStr(dc, Tr(L"Video Interpolation Engine", L"Moteur d'interpolation vidéo"),
@@ -2447,28 +3067,45 @@ void MainWindow::DrawSettingsModal(ID2D1DeviceContext* dc, float w, float h) {
             m_fmtTitle.Get(), D2D1::RectF(lx, y, rx, y + 20), kTextMain, DWRITE_TEXT_ALIGNMENT_CENTER);
         y += 24.0f;
         float modW = (rx - lx - 12.0f) * 0.5f;
-        auto drawModCard = [&](float x0, const wchar_t* name, bool inst, const std::wstring& ver, bool dlNow, int pct, int idDl, int idDel) {
+        auto drawModCard = [&](float x0, const wchar_t* name, bool inst, bool hasUpd, const std::wstring& ver, bool dlNow, int pct, int idDl, int idDel) {
             D2D1_RECT_F card = D2D1::RectF(x0, y, x0 + modW, y + 60.0f);
-            FillRoundRect(dc, card, 10.0f, inst ? Hex(0x0B241E, 0.72f) : D2D1::ColorF(1, 1, 1, 0.04f));
-            StrokeRoundRect(dc, card, 10.0f, inst ? Hex(0x34D399, 0.35f) : D2D1::ColorF(1, 1, 1, 0.11f));
+            bool redAlert = (inst && hasUpd && !dlNow);
+            D2D1_COLOR_F cardBg = redAlert ? Hex(0x2B1016, 0.78f) : (inst ? Hex(0x0B241E, 0.72f) : D2D1::ColorF(1, 1, 1, 0.04f));
+            D2D1_COLOR_F cardBd = redAlert ? Hex(0xEF4444, 0.55f) : (inst ? Hex(0x34D399, 0.35f) : D2D1::ColorF(1, 1, 1, 0.11f));
+            FillRoundRect(dc, card, 10.0f, cardBg);
+            StrokeRoundRect(dc, card, 10.0f, cardBd);
             DrawTextStr(dc, name, m_fmtSmall.Get(), D2D1::RectF(card.left + 12, card.top + 8, card.right - 12, card.top + 28), kTextMain);
             std::wstring st = dlNow
                 ? (std::wstring(Tr(L"Downloading: ", L"Téléchargement : ")) + std::to_wstring(std::max(0, pct)) + L"%")
-                : (inst ? (std::wstring(Tr(L"Installed · ", L"Installé · ")) + (ver.empty() ? L"x64" : (L"v" + ver)))
-                        : Tr(L"Not installed", L"Non installé"));
-            DrawTextStr(dc, st, m_fmtMicro.Get(), D2D1::RectF(card.left + 12, card.top + 30, card.right - 148, card.bottom - 8),
-                inst ? kEmerald : (dlNow ? kIceLight : kTextDim));
+                : (redAlert
+                    ? (std::wstring(Tr(L"Update available · ", L"Mise à jour dispo · ")) + (ver.empty() ? L"x64" : (L"v" + ver)))
+                    : (inst ? (std::wstring(Tr(L"Installed · ", L"Installé · ")) + (ver.empty() ? L"x64" : (L"v" + ver)))
+                            : Tr(L"Not installed", L"Non installé")));
+            D2D1_COLOR_F stCol = dlNow ? kIceLight : (redAlert ? kRedSoft : (inst ? kEmerald : kTextDim));
+            DrawTextStr(dc, st, m_fmtMicro.Get(), D2D1::RectF(card.left + 12, card.top + 30, card.right - 148, card.bottom - 8), stCol);
             if (inst && !dlNow) {
                 drawBtn(D2D1::RectF(card.right - 144, card.top + 16, card.right - 78, card.bottom - 16), Tr(L"Remove", L"Suppr."), idDel, false);
-                drawBtn(D2D1::RectF(card.right - 72, card.top + 16, card.right - 10, card.bottom - 16), Tr(L"Update", L"MAJ"), idDl, true);
+                D2D1_RECT_F updR = D2D1::RectF(card.right - 72, card.top + 16, card.right - 10, card.bottom - 16);
+                if (redAlert) {
+                    m_hits.push_back({ updR, idDl });
+                    bool hv = (m_hoverHit == idDl);
+                    DrawButtonGlow(dc, updR, 8.0f, GetHoverGlow(idDl));
+                    FillRoundRect(dc, updR, 8.0f, Hex(0xEF4444, hv ? 0.34f : 0.22f));
+                    StrokeRoundRect(dc, updR, 8.0f, Hex(0xEF4444, 0.65f));
+                    DrawTextStr(dc, Tr(L"Update", L"MAJ"), m_fmtSmall.Get(), updR, Hex(0xFCA5A5), DWRITE_TEXT_ALIGNMENT_CENTER);
+                } else {
+                    drawBtn(updR, Tr(L"Update", L"MAJ"), idDl, true);
+                }
             } else {
                 drawBtn(D2D1::RectF(card.right - 120, card.top + 16, card.right - 10, card.bottom - 16),
                     dlNow ? Tr(L"Working...", L"En cours...") : Tr(L"Download x64", L"Télécharger"), idDl, true);
             }
         };
-        drawModCard(lx, L"FFmpeg x64 (LGPL)", CodecRuntime::Instance().IsLoaded(), CodecRuntime::Instance().GetFfmpegVersion(),
+        drawModCard(lx, L"FFmpeg x64 (LGPL)", CodecRuntime::Instance().IsLoaded(), CodecRuntime::Instance().HasUpdateAvailable(),
+            CodecRuntime::Instance().GetFfmpegVersion(),
             m_ffModDownloading.load(), m_ffModProgress.load(), HIT_SET_DL_FFMPEG, HIT_SET_DEL_FFMPEG);
-        drawModCard(lx + modW + 12.0f, L"yt-dlp x64 (Web / YouTube)", YtDlpRuntime::Instance().IsInstalled(), YtDlpRuntime::Instance().GetVersion(),
+        drawModCard(lx + modW + 12.0f, L"yt-dlp x64 (Web / YouTube)", YtDlpRuntime::Instance().IsInstalled(), YtDlpRuntime::Instance().HasUpdateAvailable(),
+            YtDlpRuntime::Instance().GetVersion(),
             m_ytModDownloading.load(), m_ytModProgress.load(), HIT_SET_DL_YTDLP, HIT_SET_DEL_YTDLP);
         y += 70.0f;
 
@@ -2569,12 +3206,26 @@ void MainWindow::DrawAboutModal(ID2D1DeviceContext* dc, float w, float h) {
     FillRoundRect(dc, D2D1::RectF(0, 0, w, h), 0.0f, Hex(0x04060A, 0.65f));
     float mw = std::min(560.0f, w - 36.0f);
     float mh = std::min(486.0f, h - 36.0f);
-    D2D1_RECT_F mr = D2D1::RectF((w - mw) * 0.5f, (h - mh) * 0.5f, (w + mw) * 0.5f, (h + mh) * 0.5f);
+    float baseX = (w - mw) * 0.5f;
+    float baseY = (h - mh) * 0.5f;
+    float minX = 12.0f, maxX = std::max(12.0f, w - mw - 12.0f);
+    float minY = 12.0f, maxY = std::max(12.0f, h - mh - 12.0f);
+    float left = std::clamp(baseX + m_aboutOffX, minX, maxX);
+    float top  = std::clamp(baseY + m_aboutOffY, minY, maxY);
+    m_aboutOffX = left - baseX;
+    m_aboutOffY = top - baseY;
+    D2D1_RECT_F mr = D2D1::RectF(left, top, left + mw, top + mh);
     float cx = (mr.left + mr.right) * 0.5f;
     m_hits.push_back({ mr, HIT_UI_CONSUME });
+    D2D1_RECT_F dragHdr = D2D1::RectF(mr.left, mr.top, mr.right - 48.0f, mr.top + 106.0f);
+    m_hits.push_back({ dragHdr, HIT_ABOUT_DRAG });
 
     FillRoundRect(dc, mr, 18.0f, Hex(0x0D111A, 0.98f));
     StrokeRoundRect(dc, mr, 18.0f, Hex(0x38BDF8, 0.30f));
+
+    // Subtle drag handle pill
+    FillRoundRect(dc, D2D1::RectF(cx - 20.0f, mr.top + 6.0f, cx + 20.0f, mr.top + 9.5f), 2.0f,
+        (m_hoverHit == HIT_ABOUT_DRAG || m_modalDragTarget == 2) ? Hex(0x38BDF8, 0.55f) : D2D1::ColorF(1, 1, 1, 0.16f));
 
     auto* dw = m_gpu.GetDWriteFactory();
     auto measureW = [&](const std::wstring& s, IDWriteTextFormat* fmt, float fallback) -> float {
@@ -2603,9 +3254,9 @@ void MainWindow::DrawAboutModal(ID2D1DeviceContext* dc, float w, float h) {
     // Centered hero logo
     DrawObsidianLogo(dc, D2D1::RectF(cx - 36.0f, mr.top + 26.0f, cx + 36.0f, mr.top + 98.0f), true);
 
-    // Centered "Z-Player" (ice-blue) + "v1.0" (plain white, no box/pill)
+    // Centered "Z-Player" (ice-blue) + "v1.1" (plain white, no box/pill)
     const std::wstring appName = L"Z-Player";
-    const std::wstring appVer = L"v1.0";
+    const std::wstring appVer = L"v1.1";
     float wName = measureW(appName, m_fmtHero.Get(), 118.0f);
     float wVer = measureW(appVer, m_fmtTitle.Get(), 30.0f);
     float gapNV = 8.0f;
@@ -2664,28 +3315,31 @@ void MainWindow::DrawAboutModal(ID2D1DeviceContext* dc, float w, float h) {
             bd = hv ? Hex(0x38BDF8, 0.55f) : D2D1::ColorF(1, 1, 1, 0.14f);
             fg = hv ? kIceLight : kTextMuted;
         }
+        DrawButtonGlow(dc, br, 15.0f, GetHoverGlow(m.id));
         FillRoundRect(dc, br, 15.0f, bg);
         StrokeRoundRect(dc, br, 15.0f, bd);
         DrawTextStr(dc, m.label, m_fmtMicro.Get(), br, fg, DWRITE_TEXT_ALIGNMENT_CENTER);
         bx += m.bw + btnGap;
     }
 
-    // 3-tab segmented switcher
-    float tabGap = 8.0f;
-    float tabW = (mw - 48.0f - tabGap * 2.0f) / 3.0f;
+    // 4-tab segmented switcher (Overview / Shortcuts / Changelog / Licenses)
+    float tabGap = 7.0f;
+    float tabW = (mw - 48.0f - tabGap * 3.0f) / 4.0f;
     float tabTop = mr.top + 240.0f, tabBot = mr.top + 272.0f;
-    const wchar_t* tabLabels[3] = {
+    const wchar_t* tabLabels[4] = {
         Tr(L"Overview", L"Infos"),
         Tr(L"Shortcuts", L"Raccourcis"),
+        Tr(L"Changelog", L"Nouveautés"),
         Tr(L"Licenses", L"Licences")
     };
-    const int tabIds[3] = { HIT_ABOUT_TAB_INFO, HIT_ABOUT_TAB_KEYS, HIT_ABOUT_TAB_LIC };
-    for (int i = 0; i < 3; ++i) {
+    const int tabIds[4] = { HIT_ABOUT_TAB_INFO, HIT_ABOUT_TAB_KEYS, HIT_ABOUT_TAB_CHANGELOG, HIT_ABOUT_TAB_LIC };
+    for (int i = 0; i < 4; ++i) {
         float tx = mr.left + 24.0f + i * (tabW + tabGap);
         D2D1_RECT_F tr = D2D1::RectF(tx, tabTop, tx + tabW, tabBot);
         m_hits.push_back({ tr, tabIds[i] });
         bool act = (m_aboutTab == i);
         bool hv = (m_hoverHit == tabIds[i]);
+        DrawButtonGlow(dc, tr, 9.0f, GetHoverGlow(tabIds[i]));
         FillRoundRect(dc, tr, 9.0f, act ? Hex(0x38BDF8, 0.22f) : D2D1::ColorF(1, 1, 1, hv ? 0.08f : 0.04f));
         StrokeRoundRect(dc, tr, 9.0f, act ? Hex(0x38BDF8, 0.55f) : D2D1::ColorF(1, 1, 1, 0.10f));
         DrawTextStr(dc, tabLabels[i], m_fmtSmall.Get(), tr, act ? kIceLight : (hv ? kTextMain : kTextMuted), DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -2711,7 +3365,7 @@ void MainWindow::DrawAboutModal(ID2D1DeviceContext* dc, float w, float h) {
 
         struct Kv { const wchar_t* k; std::wstring v; };
         Kv rows[6] = {
-            { L"Version", L"Z-Player v1.0 (x64)" },
+            { L"Version", L"Z-Player v1.1 (x64)" },
             { L"GPU", m_gpu.GetGpuName() },
             { L"Interpolation", L"RIFE v4.6 (Direct3D 11) + MEMC GPU" },
             { L"FFmpeg", ffVal },
@@ -2765,6 +3419,69 @@ void MainWindow::DrawAboutModal(ID2D1DeviceContext* dc, float w, float h) {
             DrawTextStr(dc, rightCol[i].v, m_fmtMicro.Get(), D2D1::RectF(rx0 + 84.0f, ry, rx0 + colW, ry + rowH), Hex(0xCBD5E1, 1.0f));
             ry += rowH;
         }
+    } else if (m_aboutTab == 2) {
+        DrawTextStr(dc,
+            Tr(L"Changes since v1.0", L"Changements depuis la v1.0"),
+            m_fmtSmall.Get(),
+            D2D1::RectF(panel.left + 12.0f, panel.top + 6.0f, panel.right - 12.0f, panel.top + 28.0f),
+            kIceBlue, DWRITE_TEXT_ALIGNMENT_CENTER);
+        m_brush->SetColor(D2D1::ColorF(1, 1, 1, 0.08f));
+        dc->DrawLine(D2D1::Point2F(panel.left + 16.0f, panel.top + 31.0f),
+                     D2D1::Point2F(panel.right - 16.0f, panel.top + 31.0f), m_brush.Get(), 1.0f);
+
+        struct ChSec {
+            const wchar_t* tag;
+            D2D1_COLOR_F col;
+            const wchar_t* line1;
+            const wchar_t* line2;
+        };
+        ChSec secs[3] = {
+            {
+                Tr(L"Added", L"Ajouté"),
+                kEmerald,
+                Tr(L"• 10-band real-time equalizer (31 Hz-16 kHz) + 5 presets",
+                   L"• Égaliseur 10 bandes temps réel (31 Hz-16 kHz) + 5 préréglages"),
+                Tr(L"• System tray on close (remembered), #38BDF8 glow & restart prompt",
+                   L"• Zone de notification (choix mémorisé), halo #38BDF8 & redémarrage")
+            },
+            {
+                Tr(L"Improved", L"Amélioré"),
+                kIceLight,
+                Tr(L"• Simplified control bar & cleaner audio logo (no ring behind logo)",
+                   L"• Barre de commandes simplifiée & logo audio épuré (sans rond)"),
+                Tr(L"• Draggable Settings / About modals & red module update alerts",
+                   L"• Fenêtres Paramètres / À propos déplaçables & alertes MAJ en rouge")
+            },
+            {
+                Tr(L"Fixed", L"Corrigé"),
+                kAmber,
+                Tr(L"• Smart video fit (vertical 9:16), normal view default & audio 600x480",
+                   L"• Redimensionnement vidéo (9:16), vue normale & audio (600x480)"),
+                Tr(L"• Secure WinHTTP + SHA-256 yt-dlp updater (no curl.exe / Sophos OK)",
+                   L"• MAJ yt-dlp sécurisée WinHTTP + SHA-256 (sans curl.exe / Sophos OK)")
+            }
+        };
+
+        float ry = panel.top + 36.0f;
+        float secH = 47.0f;
+        float splitX = panel.left + 92.0f;
+        for (int i = 0; i < 3; ++i) {
+            if (i > 0) {
+                m_brush->SetColor(D2D1::ColorF(1, 1, 1, 0.05f));
+                dc->DrawLine(D2D1::Point2F(panel.left + 16.0f, ry - 2.0f),
+                             D2D1::Point2F(panel.right - 16.0f, ry - 2.0f), m_brush.Get(), 1.0f);
+            }
+            D2D1_RECT_F pill = D2D1::RectF(panel.left + 14.0f, ry + 11.0f, splitX - 10.0f, ry + 33.0f);
+            FillRoundRect(dc, pill, 6.0f, D2D1::ColorF(secs[i].col.r, secs[i].col.g, secs[i].col.b, 0.14f));
+            StrokeRoundRect(dc, pill, 6.0f, D2D1::ColorF(secs[i].col.r, secs[i].col.g, secs[i].col.b, 0.40f));
+            DrawTextStr(dc, secs[i].tag, m_fmtMicro.Get(), pill, secs[i].col, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+            DrawTextStr(dc, secs[i].line1, m_fmtMicro.Get(),
+                D2D1::RectF(splitX, ry + 3.0f, panel.right - 12.0f, ry + 22.0f), Hex(0xE2E8F0, 1.0f));
+            DrawTextStr(dc, secs[i].line2, m_fmtMicro.Get(),
+                D2D1::RectF(splitX, ry + 22.0f, panel.right - 12.0f, ry + 41.0f), Hex(0xCBD5E1, 0.95f));
+            ry += secH;
+        }
     } else {
         struct Lic { const wchar_t* name; const wchar_t* desc; };
         Lic lics[5] = {
@@ -2789,6 +3506,101 @@ void MainWindow::DrawAboutModal(ID2D1DeviceContext* dc, float w, float h) {
     }
 }
 
+void MainWindow::DrawRestartModal(ID2D1DeviceContext* dc, float w, float h) {
+    if (!m_showRestartPrompt) return;
+    FillRoundRect(dc, D2D1::RectF(0, 0, w, h), 0.0f, Hex(0x04060A, 0.66f));
+    float mw = std::min(440.0f, w - 36.0f);
+    float mh = 186.0f;
+    D2D1_RECT_F mr = D2D1::RectF((w - mw) * 0.5f, (h - mh) * 0.5f, (w + mw) * 0.5f, (h + mh) * 0.5f);
+    m_hits.push_back({ mr, HIT_UI_CONSUME });
+
+    FillRoundRect(dc, mr, 16.0f, Hex(0x0D111A, 0.98f));
+    StrokeRoundRect(dc, mr, 16.0f, Hex(0x38BDF8, 0.40f));
+
+    DrawTextStr(dc, Tr(L"Update Complete", L"Mise à jour terminée"),
+        m_fmtTitle.Get(), D2D1::RectF(mr.left + 20, mr.top + 18, mr.right - 20, mr.top + 46), kIceBlue, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+    std::wstring body = m_restartPromptMsg.empty()
+        ? Tr(L"The update has been installed. Restart Z-Player now to apply it?",
+             L"La mise à jour a été installée. Redémarrer Z-Player maintenant pour l'appliquer ?")
+        : m_restartPromptMsg;
+    DrawTextStr(dc, body, m_fmtBody.Get(),
+        D2D1::RectF(mr.left + 24, mr.top + 52, mr.right - 24, mr.bottom - 62),
+        Hex(0xCBD5E1), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    float bw = (mw - 48.0f - 12.0f) * 0.5f;
+    float by = mr.bottom - 52.0f;
+    D2D1_RECT_F bNow = D2D1::RectF(mr.left + 24.0f, by, mr.left + 24.0f + bw, by + 36.0f);
+    D2D1_RECT_F bLat = D2D1::RectF(mr.left + 24.0f + bw + 12.0f, by, mr.right - 24.0f, by + 36.0f);
+    m_hits.push_back({ bNow, HIT_RESTART_NOW });
+    m_hits.push_back({ bLat, HIT_RESTART_LATER });
+
+    bool hvNow = (m_hoverHit == HIT_RESTART_NOW);
+    DrawButtonGlow(dc, bNow, 9.0f, GetHoverGlow(HIT_RESTART_NOW));
+    FillRoundRect(dc, bNow, 9.0f, Hex(0x38BDF8, hvNow ? 0.34f : 0.22f));
+    StrokeRoundRect(dc, bNow, 9.0f, Hex(0x38BDF8, 0.62f));
+    DrawTextStr(dc, Tr(L"Restart now", L"Redémarrer"), m_fmtSmall.Get(), bNow, kIceLight, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+    bool hvLat = (m_hoverHit == HIT_RESTART_LATER);
+    DrawButtonGlow(dc, bLat, 9.0f, GetHoverGlow(HIT_RESTART_LATER));
+    FillRoundRect(dc, bLat, 9.0f, D2D1::ColorF(1, 1, 1, hvLat ? 0.14f : 0.06f));
+    StrokeRoundRect(dc, bLat, 9.0f, D2D1::ColorF(1, 1, 1, 0.14f));
+    DrawTextStr(dc, Tr(L"Later", L"Plus tard"), m_fmtSmall.Get(), bLat, kTextMain, DWRITE_TEXT_ALIGNMENT_CENTER);
+}
+
+void MainWindow::DrawClosePromptModal(ID2D1DeviceContext* dc, float w, float h) {
+    if (!m_showClosePrompt) return;
+    FillRoundRect(dc, D2D1::RectF(0, 0, w, h), 0.0f, Hex(0x04060A, 0.68f));
+    float mw = std::min(460.0f, w - 28.0f);
+    float mh = 196.0f;
+    D2D1_RECT_F mr = D2D1::RectF((w - mw) * 0.5f, (h - mh) * 0.5f, (w + mw) * 0.5f, (h + mh) * 0.5f);
+    m_hits.push_back({ mr, HIT_UI_CONSUME });
+
+    FillRoundRect(dc, mr, 16.0f, Hex(0x0D111A, 0.98f));
+    StrokeRoundRect(dc, mr, 16.0f, Hex(0x38BDF8, 0.42f));
+
+    DrawTextStr(dc, Tr(L"Close Z-Player", L"Fermer Z-Player"),
+        m_fmtTitle.Get(), D2D1::RectF(mr.left + 20, mr.top + 16, mr.right - 20, mr.top + 44), kIceBlue, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+    DrawTextStr(dc,
+        Tr(L"Minimize Z-Player to the notification area (system tray) instead of exiting?\nYour choice will be remembered (changeable anytime in Settings).",
+           L"Réduire Z-Player dans la zone de notification au lieu de quitter ?\nVotre choix sera mémorisé (modifiable à tout moment dans Paramètres)."),
+        m_fmtBody.Get(),
+        D2D1::RectF(mr.left + 22, mr.top + 48, mr.right - 22, mr.bottom - 62),
+        Hex(0xCBD5E1), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    float gap = 8.0f;
+    float by = mr.bottom - 52.0f;
+    float availW = mw - 40.0f - gap * 2.0f;
+    float wTray = availW * 0.44f;
+    float wExit = availW * 0.28f;
+
+    D2D1_RECT_F bTray = D2D1::RectF(mr.left + 20.0f, by, mr.left + 20.0f + wTray, by + 36.0f);
+    D2D1_RECT_F bExit = D2D1::RectF(bTray.right + gap, by, bTray.right + gap + wExit, by + 36.0f);
+    D2D1_RECT_F bCanc = D2D1::RectF(bExit.right + gap, by, mr.right - 20.0f, by + 36.0f);
+    m_hits.push_back({ bTray, HIT_CLOSE_TRAY });
+    m_hits.push_back({ bExit, HIT_CLOSE_EXIT });
+    m_hits.push_back({ bCanc, HIT_CLOSE_CANCEL });
+
+    bool hvT = (m_hoverHit == HIT_CLOSE_TRAY);
+    DrawButtonGlow(dc, bTray, 9.0f, GetHoverGlow(HIT_CLOSE_TRAY));
+    FillRoundRect(dc, bTray, 9.0f, Hex(0x38BDF8, hvT ? 0.34f : 0.22f));
+    StrokeRoundRect(dc, bTray, 9.0f, Hex(0x38BDF8, 0.62f));
+    DrawTextStr(dc, Tr(L"Notification Area", L"Zone de notification"), m_fmtMicro.Get(), bTray, kIceLight, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+    bool hvE = (m_hoverHit == HIT_CLOSE_EXIT);
+    DrawButtonGlow(dc, bExit, 9.0f, GetHoverGlow(HIT_CLOSE_EXIT));
+    FillRoundRect(dc, bExit, 9.0f, hvE ? Hex(0xEF4444, 0.30f) : D2D1::ColorF(1, 1, 1, 0.06f));
+    StrokeRoundRect(dc, bExit, 9.0f, hvE ? Hex(0xEF4444, 0.58f) : D2D1::ColorF(1, 1, 1, 0.14f));
+    DrawTextStr(dc, Tr(L"Exit", L"Quitter"), m_fmtMicro.Get(), bExit, hvE ? Hex(0xFCA5A5) : kTextMain, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+    bool hvC = (m_hoverHit == HIT_CLOSE_CANCEL);
+    DrawButtonGlow(dc, bCanc, 9.0f, GetHoverGlow(HIT_CLOSE_CANCEL));
+    FillRoundRect(dc, bCanc, 9.0f, D2D1::ColorF(1, 1, 1, hvC ? 0.14f : 0.06f));
+    StrokeRoundRect(dc, bCanc, 9.0f, D2D1::ColorF(1, 1, 1, 0.14f));
+    DrawTextStr(dc, Tr(L"Cancel", L"Annuler"), m_fmtMicro.Get(), bCanc, kTextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+}
+
 void MainWindow::DrawOpenMenu(ID2D1DeviceContext* dc, float w, float h) {
     if (!m_showOpenMenu) return;
     float mw = std::min(340.0f, w - 24.0f);
@@ -2806,6 +3618,7 @@ void MainWindow::DrawOpenMenu(ID2D1DeviceContext* dc, float w, float h) {
     float y = mr.top + 10.0f;
     D2D1_RECT_F bOpen = D2D1::RectF(mr.left + 10, y, mr.right - 10, y + 34);
     m_hits.push_back({ bOpen, HIT_OPEN_FILE });
+    DrawButtonGlow(dc, bOpen, 8.0f, GetHoverGlow(HIT_OPEN_FILE));
     FillRoundRect(dc, bOpen, 8.0f, m_hoverHit == HIT_OPEN_FILE ? Hex(0x38BDF8, 0.26f) : Hex(0x38BDF8, 0.14f));
     StrokeRoundRect(dc, bOpen, 8.0f, Hex(0x38BDF8, 0.42f));
     DrawTextStr(dc, Tr(L"1. Open File...", L"1. Ouvrir un fichier..."), m_fmtSmall.Get(),
@@ -2815,6 +3628,7 @@ void MainWindow::DrawOpenMenu(ID2D1DeviceContext* dc, float w, float h) {
     D2D1_RECT_F bUrl = D2D1::RectF(mr.left + 10, y, mr.right - 10, y + 34);
     m_hits.push_back({ bUrl, HIT_OPEN_URL });
     bool hvUrl = (m_hoverHit == HIT_OPEN_URL);
+    DrawButtonGlow(dc, bUrl, 8.0f, GetHoverGlow(HIT_OPEN_URL));
     FillRoundRect(dc, bUrl, 8.0f, hvUrl ? Hex(0x38BDF8, 0.24f) : Hex(0x38BDF8, 0.10f));
     StrokeRoundRect(dc, bUrl, 8.0f, Hex(0x38BDF8, 0.34f));
     DrawTextStr(dc, Tr(L"2. Open / Download URL (YouTube / Web)...", L"2. Ouvrir / Télécharger une URL..."), m_fmtSmall.Get(),
@@ -2906,6 +3720,7 @@ void MainWindow::DrawCompactHoverControls(ID2D1DeviceContext* dc, float w, float
         else swprintf_s(dlTxt, L"↓ DL");
         D2D1_RECT_F dlR = D2D1::RectF(w - 156.0f, 10.0f, w - 100.0f, 36.0f);
         m_hits.push_back({ dlR, HIT_BAR_DOWNLOAD });
+        DrawButtonGlow(dc, dlR, 9.0f, GetHoverGlow(HIT_BAR_DOWNLOAD));
         FillRoundRect(dc, dlR, 9.0f, (dlNow || m_hoverHit == HIT_BAR_DOWNLOAD) ? Hex(0x38BDF8, 0.30f) : Hex(0x090D14, 0.80f));
         StrokeRoundRect(dc, dlR, 9.0f, Hex(0x38BDF8, 0.50f));
         DrawTextStr(dc, dlTxt, m_fmtMicro.Get(), dlR, kIceLight, DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -2919,6 +3734,7 @@ void MainWindow::DrawCompactHoverControls(ID2D1DeviceContext* dc, float w, float
     D2D1_RECT_F bCls  = D2D1::RectF(pill.right - 28.0f, pill.top + 3.0f, pill.right - 3.0f, pill.bottom - 3.0f);
     m_hits.push_back({ bExit, HIT_COMPACT_EXIT });
     m_hits.push_back({ bCls, HIT_COMPACT_CLOSE });
+    DrawButtonGlow(dc, bExit, 7.0f, GetHoverGlow(HIT_COMPACT_EXIT));
     if (m_hoverHit == HIT_COMPACT_EXIT) FillRoundRect(dc, bExit, 7.0f, Hex(0x38BDF8, 0.22f));
     if (m_hoverHit == HIT_COMPACT_CLOSE) FillRoundRect(dc, bCls, 7.0f, Hex(0xEF4444, 0.80f));
     DrawTextStr(dc, L"Normal", m_fmtMicro.Get(), bExit, kIceLight, DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -2982,6 +3798,7 @@ void MainWindow::DrawUrlModal(ID2D1DeviceContext* dc, float w, float h) {
 
     D2D1_RECT_F bPaste = D2D1::RectF(mr.right - 90, mr.top + 76, mr.right - 20, mr.top + 114);
     m_hits.push_back({ bPaste, HIT_URL_PASTE });
+    DrawButtonGlow(dc, bPaste, 9.0f, GetHoverGlow(HIT_URL_PASTE));
     FillRoundRect(dc, bPaste, 9.0f, D2D1::ColorF(1, 1, 1, m_hoverHit == HIT_URL_PASTE ? 0.14f : 0.07f));
     StrokeRoundRect(dc, bPaste, 9.0f, D2D1::ColorF(1, 1, 1, 0.14f));
     DrawTextStr(dc, Tr(L"Paste", L"Coller"), m_fmtMicro.Get(), bPaste, kTextMain, DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -3003,6 +3820,7 @@ void MainWindow::DrawUrlModal(ID2D1DeviceContext* dc, float w, float h) {
     if (!ytInst && !ytDl) {
         D2D1_RECT_F bYt = D2D1::RectF(stRow.right - 134, stRow.top + 4, stRow.right - 6, stRow.bottom - 4);
         m_hits.push_back({ bYt, HIT_URL_DL_YTDLP });
+        DrawButtonGlow(dc, bYt, 6.0f, GetHoverGlow(HIT_URL_DL_YTDLP));
         FillRoundRect(dc, bYt, 6.0f, Hex(0x38BDF8, m_hoverHit == HIT_URL_DL_YTDLP ? 0.32f : 0.20f));
         StrokeRoundRect(dc, bYt, 6.0f, Hex(0x38BDF8, 0.50f));
         DrawTextStr(dc, Tr(L"Download yt-dlp", L"Installer yt-dlp"), m_fmtMicro.Get(), bYt, kIceLight, DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -3014,6 +3832,7 @@ void MainWindow::DrawUrlModal(ID2D1DeviceContext* dc, float w, float h) {
         D2D1_RECT_F br = D2D1::RectF(x0, by, x0 + bw, by + 36.0f);
         m_hits.push_back({ br, id });
         bool hv = (m_hoverHit == id);
+        DrawButtonGlow(dc, br, 9.0f, GetHoverGlow(id));
         FillRoundRect(dc, br, 9.0f, primary ? Hex(0x38BDF8, hv ? 0.34f : 0.22f) : D2D1::ColorF(1, 1, 1, hv ? 0.14f : 0.06f));
         StrokeRoundRect(dc, br, 9.0f, primary ? Hex(0x38BDF8, 0.60f) : D2D1::ColorF(1, 1, 1, 0.12f));
         DrawTextStr(dc, lbl, m_fmtSmall.Get(), br, primary ? kIceLight : kTextMain, DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -3070,8 +3889,8 @@ void MainWindow::DrawContextMenu(ID2D1DeviceContext* dc, float w, float h) {
 
 void MainWindow::DrawTooltip(ID2D1DeviceContext* dc, float w, float h) {
     (void)h;
-    if (m_showSettings || m_showUrlModal || m_showContextMenu || m_showOpenMenu ||
-        m_showPopover || m_showSubPopover || m_showFavorites || m_showPlaylist) return;
+    if (m_showSettings || m_showUrlModal || m_showContextMenu || m_showOpenMenu || m_showRestartPrompt || m_showClosePrompt ||
+        m_showPopover || m_showEqPopover || m_showSubPopover || m_showFavorites || m_showPlaylist) return;
 
     const wchar_t* tip = nullptr;
     if (m_showAbout) {
@@ -3086,12 +3905,10 @@ void MainWindow::DrawTooltip(ID2D1DeviceContext* dc, float w, float h) {
         case HIT_BAR_PREV:     tip = Tr(L"Previous file", L"Fichier précédent"); break;
         case HIT_BAR_PLAY:     tip = m_media.IsPlaying() ? Tr(L"Pause (Space)", L"Pause (Espace)") : Tr(L"Play (Space)", L"Lecture (Espace)"); break;
         case HIT_BAR_NEXT:     tip = Tr(L"Next file", L"Fichier suivant"); break;
-        case HIT_BAR_BACK5:    tip = Tr(L"Back 5 s (←)", L"Reculer de 5 s (←)"); break;
-        case HIT_BAR_FWD5:     tip = Tr(L"Forward 5 s (→)", L"Avancer de 5 s (→)"); break;
         case HIT_BAR_MUTE:     tip = m_settings.muted ? Tr(L"Unmute (M)", L"Activer le son (M)") : Tr(L"Mute (M)", L"Couper le son (M)"); break;
         case HIT_BAR_DOWNLOAD: tip = Tr(L"Download video", L"Télécharger la vidéo"); break;
         case HIT_BAR_FPS:      tip = Tr(L"Interpolation engine (RIFE / MEMC)", L"Moteur d'interpolation (RIFE / MEMC)"); break;
-        case HIT_BAR_SPEED:    tip = Tr(L"Playback speed (Ctrl+↑/↓)", L"Vitesse de lecture (Ctrl+↑/↓)"); break;
+        case HIT_BAR_EQ:       tip = Tr(L"10-band equalizer", L"Égaliseur 10 bandes"); break;
         case HIT_BAR_SUB:      tip = Tr(L"Subtitles & Audio tracks", L"Sous-titres & pistes audio"); break;
         case HIT_BAR_PLAYLIST: tip = Tr(L"Playlist", L"File de lecture"); break;
         case HIT_BAR_COMPACT:  tip = Tr(L"Compact mode", L"Mode compact"); break;
@@ -3348,13 +4165,20 @@ void MainWindow::RunDiagControlSequence(double now) {
     if (m_diag.testBehavior && m_media.IsOpen()) {
         if (m_behStage == 0 && now >= 0.8) {
             float scale = m_gpu.GetDpi() / 96.0f;
+            RECT wk = GetCurrentWorkArea();
+            LONG workW = wk.right - wk.left;
+            LONG workH = wk.bottom - wk.top;
             MINMAXINFO mmi = {};
             HandleMessage(WM_GETMINMAXINFO, 0, reinterpret_cast<LPARAM>(&mmi));
-            bool okNormal = (mmi.ptMinTrackSize.x >= (LONG)(755 * scale) && mmi.ptMinTrackSize.y >= (LONG)(435 * scale));
+            bool okNormal = m_media.HasVideo()
+                ? (mmi.ptMinTrackSize.x >= (LONG)(475 * scale) && mmi.ptMinTrackSize.y >= (LONG)(295 * scale) &&
+                   mmi.ptMinTrackSize.x <= workW && mmi.ptMinTrackSize.y <= workH)
+                : (mmi.ptMinTrackSize.x >= (LONG)(595 * scale) && mmi.ptMinTrackSize.y >= (LONG)(475 * scale) &&
+                   mmi.ptMinTrackSize.x <= workW && mmi.ptMinTrackSize.y <= workH);
             m_compactMode = true;
             MINMAXINFO mmiC = {};
             HandleMessage(WM_GETMINMAXINFO, 0, reinterpret_cast<LPARAM>(&mmiC));
-            bool okCompact = (mmiC.ptMinTrackSize.x <= (LONG)(340 * scale) && mmiC.ptMinTrackSize.y <= (LONG)(200 * scale));
+            bool okCompact = (mmiC.ptMinTrackSize.x <= (LONG)(345 * scale) && mmiC.ptMinTrackSize.y <= (LONG)(225 * scale));
             m_compactMode = false;
             m_behMinSizeOk = okNormal && okCompact;
             m_behStage = 1;
@@ -3481,6 +4305,7 @@ void MainWindow::RunDiagControlSequence(double now) {
 }
 
 void MainWindow::UpdateFramePairAndRender(bool forceRender) {
+    if (m_inTray) { Sleep(15); return; }
     if (!m_gpu.GetD2DContext() || !m_brush) return;
     float dpi = m_gpu.GetDpi();
     float w = (float)m_gpu.GetSwapWidth() * 96.0f / dpi;
@@ -3489,6 +4314,7 @@ void MainWindow::UpdateFramePairAndRender(bool forceRender) {
 
     RunDiagControlSequence(now);
     PollRadioArtwork();
+    UpdateHoverGlows(now);
 
     int displayHz = ZPSettings::GetDisplayRefreshHz(m_hwnd);
     int cfgTarget = ZPSettings::EffectiveTargetFps(m_settings, m_hwnd);
@@ -3553,9 +4379,9 @@ void MainWindow::UpdateFramePairAndRender(bool forceRender) {
         else m_media.Pause();
     }
 
-    bool forceShow = !m_media.IsOpen() || !hasVid || !m_media.IsPlaying() || m_showPopover || m_showSubPopover
-        || m_showPlaylist || m_showFavorites || m_showSettings || m_showAbout
-        || m_seeking || m_volDragging || m_mouseDipY < 56.0f || m_mouseDipY > (h - 115.0f);
+    bool forceShow = !m_media.IsOpen() || !hasVid || !m_media.IsPlaying() || m_showPopover || m_showEqPopover || m_showSubPopover
+        || m_showPlaylist || m_showFavorites || m_showSettings || m_showAbout || m_showRestartPrompt || m_showClosePrompt
+        || m_seeking || m_volDragging || m_eqDragBand >= 0 || m_mouseDipY < 56.0f || m_mouseDipY > (h - 115.0f);
     float desiredAlpha = (forceShow || (now - m_lastMouseMoveSec) < 2.6) ? 1.0f : 0.0f;
     m_uiAlpha += (desiredAlpha - m_uiAlpha) * 0.18f;
 
@@ -3566,11 +4392,13 @@ void MainWindow::UpdateFramePairAndRender(bool forceRender) {
     if (hasVid && m_hasFrameA) {
         float vw = (float)m_media.GetVideoWidth(), vh = (float)m_media.GetVideoHeight();
         D2D1_RECT_F dst;
-        if (vw > 0 && vh > 0 && h > 0 && std::fabs((w / h) - (vw / vh)) < 0.015f) {
+        float vidRatio = (vw > 0 && vh > 0) ? (vw / vh) : 1.0f;
+        float winRatio = (h > 0) ? (w / h) : 1.0f;
+        if (vw > 0 && vh > 0 && h > 0 && std::fabs(winRatio - vidRatio) / vidRatio < 0.008f) {
             dst = D2D1::RectF(0.0f, 0.0f, w, h);
         } else {
-            float scale = (vw > 0 && vh > 0) ? std::min(w / vw, h / vh) : 1.0f;
-            float rw = vw * scale, rh = vh * scale;
+            float sc = (vw > 0 && vh > 0) ? std::min(w / vw, h / vh) : 1.0f;
+            float rw = vw * sc, rh = vh * sc;
             dst = D2D1::RectF((w - rw) * 0.5f, (h - rh) * 0.5f, (w + rw) * 0.5f, (h + rh) * 0.5f);
         }
 
@@ -3622,6 +4450,7 @@ void MainWindow::UpdateFramePairAndRender(bool forceRender) {
         DrawSubtitleOverlay(dc, w, h);
         DrawTopBar(dc, w, m_uiAlpha);
         DrawTransportBar(dc, w, h, m_uiAlpha);
+        DrawEqPopover(dc, w, h);
         DrawSubAudioPopover(dc, w, h);
         DrawPlaylistDrawer(dc, w, h);
         DrawOsdAndHud(dc, w, h);
@@ -3632,6 +4461,8 @@ void MainWindow::UpdateFramePairAndRender(bool forceRender) {
     DrawSettingsModal(dc, w, h);
     DrawAboutModal(dc, w, h);
     DrawUrlModal(dc, w, h);
+    DrawRestartModal(dc, w, h);
+    DrawClosePromptModal(dc, w, h);
     DrawContextMenu(dc, w, h);
     DrawTooltip(dc, w, h);
     DrawSubtitlePreviewOverlay(dc, w, h);
@@ -3680,7 +4511,20 @@ void MainWindow::WriteDiagReport() {
     f << "usingFfmpeg=" << (m_media.IsUsingFfmpeg() ? 1 : 0) << "\n";
     f << "activeEngine=" << toU8(InterpolationManager::EngineShortLabel(tel.activeEngine)) << "\n";
     f << "open=" << (m_media.IsOpen() ? 1 : 0) << "\n";
+    f << "hasVideo=" << (m_media.HasVideo() ? 1 : 0) << "\n";
     f << "hasAudio=" << (m_media.HasAudio() ? 1 : 0) << "\n";
+    f << "compactMode=" << (m_compactMode ? 1 : 0) << "\n";
+    f << "videoW=" << m_media.GetVideoWidth() << "\n";
+    f << "videoH=" << m_media.GetVideoHeight() << "\n";
+    {
+        RECT wr = {}, wk = GetCurrentWorkArea();
+        GetWindowRect(m_hwnd, &wr);
+        f << "winW=" << (wr.right - wr.left) << "\n";
+        f << "winH=" << (wr.bottom - wr.top) << "\n";
+        f << "workW=" << (wk.right - wk.left) << "\n";
+        f << "workH=" << (wk.bottom - wk.top) << "\n";
+        f << "fitsWorkArea=" << ((wr.left >= wk.left && wr.top >= wk.top && wr.right <= wk.right && wr.bottom <= wk.bottom) ? 1 : 0) << "\n";
+    }
     f << "outFps=" << m_measuredOutFps << "\n";
     f << "hasCoverArt=" << (m_hasCoverArt ? 1 : 0) << "\n";
     if (m_diag.testAssoc) {
@@ -3758,34 +4602,68 @@ int MainWindow::HitTest(float x, float y) const {
 }
 
 void MainWindow::HandleClick(int id, float x, float y) {
-    (void)y;
     double now = NowSec(m_qpcFreq, m_startQpc);
     auto closePopups = [&]() {
         m_showOpenMenu = false;
         m_showContextMenu = false;
         m_showUrlModal = false;
-        m_showPopover = false; m_showSubPopover = false;
+        m_showPopover = false; m_showEqPopover = false; m_showSubPopover = false;
         m_showPlaylist = false; m_showFavorites = false;
         m_showSettings = false; m_showAbout = false;
     };
 
     switch (id) {
     case HIT_UI_CONSUME:   return;
+    case HIT_SET_DRAG:
+    case HIT_ABOUT_DRAG:
+        m_modalDragTarget = (id == HIT_SET_DRAG) ? 1 : 2;
+        GetCursorPos(&m_modalDragStartCur);
+        GetWindowRect(m_hwnd, &m_modalDragStartWin);
+        m_modalDragStartOffX = (id == HIT_SET_DRAG) ? m_settingsOffX : m_aboutOffX;
+        m_modalDragStartOffY = (id == HIT_SET_DRAG) ? m_settingsOffY : m_aboutOffY;
+        SetCapture(m_hwnd);
+        return;
+    case HIT_RESTART_NOW:   m_showRestartPrompt = false; RestartApplication(); return;
+    case HIT_RESTART_LATER: m_showRestartPrompt = false; return;
+    case HIT_CLOSE_TRAY:
+        m_settings.closeAction = 1;
+        ZPSettings::Save(m_settings);
+        m_showClosePrompt = false;
+        MinimizeToTray();
+        return;
+    case HIT_CLOSE_EXIT:
+        m_settings.closeAction = 2;
+        ZPSettings::Save(m_settings);
+        m_showClosePrompt = false;
+        RemoveTrayIcon();
+        DestroyWindow(m_hwnd);
+        return;
+    case HIT_CLOSE_CANCEL:
+        m_showClosePrompt = false;
+        return;
+    case HIT_SET_CLOSE_ACTION:
+        m_settings.closeAction = (m_settings.closeAction + 1) % 3;
+        ZPSettings::Save(m_settings);
+        ShowOsd(m_settings.closeAction == 1
+            ? Tr(L"Close button: Notification Area", L"Croix : Zone de notification")
+            : (m_settings.closeAction == 2 ? Tr(L"Close button: Exit", L"Croix : Quitter") : Tr(L"Close button: Ask", L"Croix : Demander")));
+        return;
     case HIT_WIN_MIN:      ShowWindow(m_hwnd, SW_MINIMIZE); return;
     case HIT_WIN_MAX:      if (m_fullscreen) ToggleFullscreen(); else ShowWindow(m_hwnd, IsZoomed(m_hwnd) ? SW_RESTORE : SW_MAXIMIZE); return;
     case HIT_WIN_CLOSE:
-    case HIT_COMPACT_CLOSE: DestroyWindow(m_hwnd); return;
+    case HIT_COMPACT_CLOSE: HandleCloseRequest(); return;
     case HIT_BAR_COMPACT:
     case HIT_COMPACT_EXIT: ToggleCompactMode(); return;
-    case HIT_ABOUT_BTN:    { bool v = !m_showAbout; if (v && m_compactMode) ToggleCompactMode(true); closePopups(); m_showAbout = v; if (v) m_aboutTab = 0; return; }
+    case HIT_ABOUT_BTN:    { bool v = !m_showAbout; if (v && m_compactMode) ToggleCompactMode(true); closePopups(); m_showAbout = v; if (v) { m_aboutTab = 0; m_aboutOffX = 0.0f; m_aboutOffY = 0.0f; } return; }
     case HIT_ABOUT_CLOSE:  m_showAbout = false; return;
     case HIT_ABOUT_TAB_INFO: m_aboutTab = 0; return;
     case HIT_ABOUT_TAB_KEYS: m_aboutTab = 1; return;
-    case HIT_ABOUT_TAB_LIC:  m_aboutTab = 2; return;
+    case HIT_ABOUT_TAB_CHANGELOG: m_aboutTab = 2; return;
+    case HIT_ABOUT_TAB_LIC:  m_aboutTab = 3; return;
     case HIT_ABOUT_LINK_RIFE:   ShellExecuteW(nullptr, L"open", L"https://github.com/hzwer/Practical-RIFE", nullptr, nullptr, SW_SHOWNORMAL); return;
     case HIT_ABOUT_LINK_FFMPEG: ShellExecuteW(nullptr, L"open", L"https://ffmpeg.org/", nullptr, nullptr, SW_SHOWNORMAL); return;
     case HIT_ABOUT_LINK_YTDLP:  ShellExecuteW(nullptr, L"open", L"https://github.com/yt-dlp/yt-dlp", nullptr, nullptr, SW_SHOWNORMAL); return;
-    case HIT_SETTINGS_BTN: { bool v = !m_showSettings; if (v && m_compactMode) ToggleCompactMode(true); closePopups(); m_showSettings = v; if (v) SyncAssocCheckboxes(); return; }
+    case HIT_SETTINGS_BTN: { bool v = !m_showSettings; if (v && m_compactMode) ToggleCompactMode(true); closePopups(); m_showSettings = v; if (v) { m_settingsOffX = 0.0f; m_settingsOffY = 0.0f; SyncAssocCheckboxes(); TriggerModuleUpdateCheck(); } return; }
     case HIT_SET_CLOSE:    m_showSettings = false; return;
     case HIT_FAV_BTN:      { bool v = !m_showFavorites; if (v && m_compactMode) ToggleCompactMode(true); closePopups(); m_showFavorites = v; return; }
     case HIT_FAV_CLOSE:    m_showFavorites = false; return;
@@ -3797,8 +4675,8 @@ void MainWindow::HandleClick(int id, float x, float y) {
     case HIT_CTX_RECENTS:   m_showContextMenu = false; closePopups(); m_openBtnRect = D2D1::RectF(m_ctxX, m_ctxY - 8.0f, m_ctxX + 340.0f, m_ctxY - 8.0f); m_showOpenMenu = true; m_openMenuScroll = 0.0f; return;
     case HIT_CTX_COMPACT:   m_showContextMenu = false; ToggleCompactMode(); return;
     case HIT_CTX_FAV:       m_showContextMenu = false; if (m_compactMode) ToggleCompactMode(true); closePopups(); m_showFavorites = true; return;
-    case HIT_CTX_SETTINGS:  m_showContextMenu = false; if (m_compactMode) ToggleCompactMode(true); closePopups(); m_showSettings = true; SyncAssocCheckboxes(); return;
-    case HIT_CTX_ABOUT:     m_showContextMenu = false; if (m_compactMode) ToggleCompactMode(true); closePopups(); m_showAbout = true; m_aboutTab = 0; return;
+    case HIT_CTX_SETTINGS:  m_showContextMenu = false; if (m_compactMode) ToggleCompactMode(true); closePopups(); m_showSettings = true; m_settingsOffX = 0.0f; m_settingsOffY = 0.0f; SyncAssocCheckboxes(); TriggerModuleUpdateCheck(); return;
+    case HIT_CTX_ABOUT:     m_showContextMenu = false; if (m_compactMode) ToggleCompactMode(true); closePopups(); m_showAbout = true; m_aboutTab = 0; m_aboutOffX = 0.0f; m_aboutOffY = 0.0f; return;
     case HIT_URL_CLOSE:     m_showUrlModal = false; return;
     case HIT_URL_PASTE:     { std::wstring c = ReadClipboardUrl(); if (!c.empty()) m_urlInput = c; else if (OpenClipboard(nullptr)) { HANDLE h = GetClipboardData(CF_UNICODETEXT); if (h) { const wchar_t* s = static_cast<const wchar_t*>(GlobalLock(h)); if (s) m_urlInput = s; GlobalUnlock(h); } CloseClipboard(); } return; }
     case HIT_URL_CLEAR:     m_urlInput.clear(); return;
@@ -3842,6 +4720,17 @@ void MainWindow::HandleClick(int id, float x, float y) {
     case HIT_PL_ADD:       ShowOpenFileDialog(); return;
     case HIT_FPS_PILL:
     case HIT_BAR_FPS:      { bool v = !m_showPopover; closePopups(); m_showPopover = v; return; }
+    case HIT_BAR_EQ:       { bool v = !m_showEqPopover; closePopups(); m_showEqPopover = v; return; }
+    case HIT_EQ_TOGGLE:
+        m_settings.eqEnabled = !m_settings.eqEnabled;
+        m_media.SetEqualizer(m_settings.eqEnabled, m_settings.eqBands);
+        ZPSettings::Save(m_settings);
+        ShowOsd(m_settings.eqEnabled ? Tr(L"Equalizer: ON", L"Égaliseur : ON") : Tr(L"Equalizer: OFF", L"Égaliseur : OFF"));
+        return;
+    case HIT_EQ_RESET:
+        ApplyEqPreset(0);
+        ShowOsd(Tr(L"Equalizer reset (Flat)", L"Égaliseur réinitialisé (Plat)"));
+        return;
     case HIT_BAR_SUB:      { bool v = !m_showSubPopover; closePopups(); m_showSubPopover = v; return; }
     case HIT_BAR_PLAYLIST: { bool v = !m_showPlaylist; closePopups(); m_showPlaylist = v; return; }
     case HIT_PL_CLOSE:     m_showPlaylist = false; return;
@@ -3851,7 +4740,7 @@ void MainWindow::HandleClick(int id, float x, float y) {
     case HIT_SET_TOG_STARTFS: m_settings.startFullscreen = !m_settings.startFullscreen; ZPSettings::Save(m_settings); return;
     case HIT_SET_TAB_GEN:   m_settingsTab = 0; return;
     case HIT_SET_TAB_FLUID: m_settingsTab = 1; return;
-    case HIT_SET_TAB_SUB:   m_settingsTab = 2; m_codecsScroll = 0.0f; return;
+    case HIT_SET_TAB_SUB:   m_settingsTab = 2; m_codecsScroll = 0.0f; TriggerModuleUpdateCheck(); return;
     case HIT_SCROLL_VID:
     case HIT_SCROLL_AUD:
     case HIT_SCROLL_CODECS:
@@ -3960,6 +4849,17 @@ void MainWindow::HandleClick(int id, float x, float y) {
     default: break;
     }
 
+    if (id >= HIT_EQ_PRESET_BASE && id < HIT_EQ_PRESET_BASE + 5) {
+        ApplyEqPreset(id - HIT_EQ_PRESET_BASE);
+        return;
+    }
+    if (id >= HIT_EQ_BAND_BASE && id < HIT_EQ_BAND_BASE + 10) {
+        int band = id - HIT_EQ_BAND_BASE;
+        m_eqDragBand = band;
+        SetEqBandFromY(band, y);
+        SetCapture(m_hwnd);
+        return;
+    }
     if (id >= HIT_HOME_RECENT_BASE && id < HIT_HOME_RECENT_BASE + 10) {
         int ri = id - HIT_HOME_RECENT_BASE;
         if (ri < (int)m_settings.recents.size()) OpenFilePath(m_settings.recents[ri], true);
@@ -4059,7 +4959,10 @@ void MainWindow::UpdateCursorAndHover(float x, float y) {
             m_hoverSeekRatio = std::clamp((x - hb.rect.left) / std::max(1.0f, hb.rect.right - hb.rect.left), 0.0f, 1.0f);
         }
     }
-    SetCursor(LoadCursorW(nullptr, (m_hoverHit != HIT_NONE && m_hoverHit != HIT_UI_CONSUME) ? IDC_HAND : IDC_ARROW));
+    LPCWSTR curId = IDC_ARROW;
+    if (m_hoverHit == HIT_SET_DRAG || m_hoverHit == HIT_ABOUT_DRAG) curId = IDC_SIZEALL;
+    else if (m_hoverHit != HIT_NONE && m_hoverHit != HIT_UI_CONSUME) curId = IDC_HAND;
+    SetCursor(LoadCursorW(nullptr, curId));
 }
 
 LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -4074,9 +4977,25 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 }
 
 LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
+    if (m_taskbarCreatedMsg != 0 && msg == m_taskbarCreatedMsg) {
+        if (m_inTray) {
+            m_trayIconAdded = false;
+            AddTrayIcon();
+        }
+        return 0;
+    }
     float scale = m_gpu.GetDpi() / 96.0f;
     double now = NowSec(m_qpcFreq, m_startQpc);
     switch (msg) {
+    case WM_ZP_TRAY_ICON: {
+        UINT ev = LOWORD(lp);
+        if (ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK) {
+            RestoreFromTray();
+        } else if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) {
+            ShowTrayContextMenu();
+        }
+        return 0;
+    }
     case WM_ZP_YTDLP_RESOLVED: {
         std::unique_ptr<YtResolvedMsg> rm(reinterpret_cast<YtResolvedMsg*>(lp));
         if (!rm || rm->gen != m_ytGen.load()) return 0;
@@ -4098,11 +5017,14 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         m_media.SetVolume((float)m_settings.volume / 100.0f);
         m_media.SetMuted(m_settings.muted);
         m_media.SetSpeed(m_speed);
+        m_media.SetEqualizer(m_settings.eqEnabled, m_settings.eqBands);
         if (m_media.HasVideo()) {
             m_interpMgr.NotifyVideoChanged(m_media.GetVideoWidth(), m_media.GetVideoHeight(), m_media.GetSourceFps(), now);
-            bool wasCompact = m_compactMode;
-            if (m_compactMode) m_compactMode = false;
-            FitWindowToVideo(!wasCompact);
+            m_compactMode = false;
+            FitWindowToVideo(false);
+        } else {
+            m_compactMode = false;
+            EnsureAudioWindowSize();
         }
         if (!rm->title.empty()) SetWindowTextW(m_hwnd, (rm->title + L" - Z-Player").c_str());
         ShowOsd(rm->title.empty() ? Tr(L"Web stream started", L"Lecture web lancée") : rm->title);
@@ -4130,6 +5052,32 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             wchar_t b[128];
             swprintf_s(b, Tr(L"%s installed (%s)", L"%s installé (%s)"), name, mm->text.empty() ? L"OK" : mm->text.c_str());
             ShowOsd(b);
+            if (!m_diag.enabled) {
+                wchar_t pm[256];
+                swprintf_s(pm,
+                    Tr(L"%s (%s) has been updated.\nWould you like to restart Z-Player now?",
+                       L"%s (%s) a été mis à jour.\nSouhaitez-vous redémarrer Z-Player maintenant ?"),
+                    name, mm->text.empty() ? L"OK" : mm->text.c_str());
+                m_restartPromptMsg = pm;
+                m_showRestartPrompt = true;
+            }
+        } else if (mm->pct == 102) {
+            wchar_t b[128];
+            swprintf_s(b, Tr(L"%s is already up to date (%s)", L"%s est déjà à jour (%s)"), name, mm->text.empty() ? L"OK" : mm->text.c_str());
+            ShowOsd(b);
+        } else if (mm->pct == 103) {
+            wchar_t b[128];
+            swprintf_s(b, Tr(L"%s update ready on restart", L"Mise à jour %s prête au redémarrage"), name);
+            ShowOsd(b);
+            if (!m_diag.enabled) {
+                wchar_t pm[256];
+                swprintf_s(pm,
+                    Tr(L"The %s update is ready to apply.\nRestart Z-Player now to complete the update?",
+                       L"La mise à jour de %s est prête.\nRedémarrer Z-Player maintenant pour l'appliquer ?"),
+                    name);
+                m_restartPromptMsg = pm;
+                m_showRestartPrompt = true;
+            }
         } else if (mm->pct < 0) {
             ShowOsd(mm->text.empty() ? Tr(L"Module download failed", L"Échec du téléchargement") : mm->text);
         } else {
@@ -4154,6 +5102,12 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         } else if (bm->ffStatus == 2) {
             ShowOsd(Tr(L"FFmpeg update ready on next restart", L"Mise à jour FFmpeg prête au prochain démarrage"));
         }
+        if (!m_diag.enabled && (bm->ytStatus == 2 || bm->ffStatus == 2)) {
+            m_restartPromptMsg = Tr(
+                L"A module update has been downloaded and verified.\nRestart Z-Player now to apply it?",
+                L"Une mise à jour de module a été téléchargée et vérifiée.\nRedémarrer Z-Player maintenant pour l'appliquer ?");
+            m_showRestartPrompt = true;
+        }
         return 0;
     }
     case WM_NCCALCSIZE:
@@ -4164,24 +5118,10 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_GETMINMAXINFO: {
         auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
         float s = (m_gpu.GetDpi() > 0.0f ? m_gpu.GetDpi() : 96.0f) / 96.0f;
-        if (!m_media.IsOpen()) {
-            mmi->ptMinTrackSize.x = (LONG)std::lround(540.0f * s);
-            mmi->ptMinTrackSize.y = (LONG)std::lround(380.0f * s);
-        } else if (m_media.HasVideo() && m_media.GetVideoWidth() > 0 && m_media.GetVideoHeight() > 0) {
-            double aspect = (double)m_media.GetVideoWidth() / (double)m_media.GetVideoHeight();
-            double baseMinW = (m_compactMode ? 340.0 : 760.0) * s;
-            double baseMinH = (m_compactMode ? 160.0 : 320.0) * s;
-            double minW = baseMinW, minH = baseMinW / aspect;
-            if (minH < baseMinH) { minH = baseMinH; minW = minH * aspect; }
-            mmi->ptMinTrackSize.x = (LONG)std::lround(minW);
-            mmi->ptMinTrackSize.y = (LONG)std::lround(minH);
-        } else if (m_compactMode) {
-            mmi->ptMinTrackSize.x = (LONG)std::lround(340.0f * s);
-            mmi->ptMinTrackSize.y = (LONG)std::lround(200.0f * s);
-        } else {
-            mmi->ptMinTrackSize.x = (LONG)std::lround(760.0f * s);
-            mmi->ptMinTrackSize.y = (LONG)std::lround(440.0f * s);
-        }
+        float minDipW = 540.0f, minDipH = 380.0f;
+        GetMinTrackSizeDip(minDipW, minDipH);
+        mmi->ptMinTrackSize.x = (LONG)std::lround(minDipW * s);
+        mmi->ptMinTrackSize.y = (LONG)std::lround(minDipH * s);
         return 0;
     }
     case WM_SIZING: {
@@ -4189,22 +5129,47 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             !m_showSettings && !m_showAbout && !m_showFavorites &&
             m_media.GetVideoWidth() > 0 && m_media.GetVideoHeight() > 0) {
             auto* r = reinterpret_cast<RECT*>(lp);
-            double aspect = (double)m_media.GetVideoWidth() / (double)m_media.GetVideoHeight();
-            float s = (m_gpu.GetDpi() > 0.0f ? m_gpu.GetDpi() : 96.0f) / 96.0f;
-            double baseMinW = (m_compactMode ? 340.0 : 760.0) * s;
-            double baseMinH = (m_compactMode ? 160.0 : 320.0) * s;
-            double minW = baseMinW, minH = baseMinW / aspect;
-            if (minH < baseMinH) { minH = baseMinH; minW = minH * aspect; }
+            const double aspect = (double)m_media.GetVideoWidth() / (double)m_media.GetVideoHeight();
+            const float s = (m_gpu.GetDpi() > 0.0f ? m_gpu.GetDpi() : 96.0f) / 96.0f;
+            float minDipW = 480.0f, minDipH = 300.0f;
+            GetMinTrackSizeDip(minDipW, minDipH);
+            const double minW = (double)minDipW * s;
+            const double minH = (double)minDipH * s;
+            RECT wk = GetCurrentWorkArea();
+            const double maxW = std::max(minW, (double)(wk.right - wk.left));
+            const double maxH = std::max(minH, (double)(wk.bottom - wk.top));
 
-            double w = (double)(r->right - r->left);
-            double h = (double)(r->bottom - r->top);
+            const double rawW = (double)(r->right - r->left);
+            const double rawH = (double)(r->bottom - r->top);
+            double w = rawW, h = rawH;
+
             if (wp == WMSZ_TOP || wp == WMSZ_BOTTOM) {
-                h = std::max(h, minH);
+                h = std::clamp(rawH, minH, maxH);
                 w = h * aspect;
-            } else {
-                w = std::max(w, minW);
+                if (w > maxW) { w = maxW; h = std::clamp(w / aspect, minH, maxH); }
+                if (w < minW) { w = minW; }
+            } else if (wp == WMSZ_LEFT || wp == WMSZ_RIGHT) {
+                w = std::clamp(rawW, minW, maxW);
                 h = w / aspect;
+                if (h > maxH) { h = maxH; w = std::clamp(h * aspect, minW, maxW); }
+                if (h < minH) { h = minH; }
+            } else {
+                // Corner drag: follow whichever axis gives a proportional box closer to the cursor
+                double w1 = std::clamp(rawW, minW, maxW);
+                double h1 = w1 / aspect;
+                double h2 = std::clamp(rawH, minH, maxH);
+                double w2 = h2 * aspect;
+                if (std::fabs(rawW - w2) <= std::fabs(rawH - h1)) {
+                    w = w2; h = h2;
+                } else {
+                    w = w1; h = h1;
+                }
+                if (h > maxH) { h = maxH; w = h * aspect; }
+                if (w > maxW) { w = maxW; h = w / aspect; }
+                w = std::clamp(w, minW, maxW);
+                h = std::clamp(h, minH, maxH);
             }
+
             int nw = std::max(1, (int)std::lround(w));
             int nh = std::max(1, (int)std::lround(h));
             if (wp == WMSZ_LEFT || wp == WMSZ_TOPLEFT || wp == WMSZ_BOTTOMLEFT) r->left = r->right - nw;
@@ -4233,6 +5198,8 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_CAPTURECHANGED:
         m_easyDragging = false;
+        m_modalDragTarget = 0;
+        m_eqDragBand = -1;
         m_seeking = false;
         m_volDragging = false;
         m_scrollDragTarget = 0;
@@ -4265,9 +5232,50 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_MOUSEMOVE: {
+        if (!m_mouseTracking) {
+            TRACKMOUSEEVENT tme = {};
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = m_hwnd;
+            if (TrackMouseEvent(&tme)) m_mouseTracking = true;
+        }
         float x = (float)GET_X_LPARAM(lp) / scale;
         float y = (float)GET_Y_LPARAM(lp) / scale;
         m_lastMouseMoveSec = now;
+        if (m_modalDragTarget != 0) {
+            POINT cur; GetCursorPos(&cur);
+            float dxDip = (float)(cur.x - m_modalDragStartCur.x) / scale;
+            float dyDip = (float)(cur.y - m_modalDragStartCur.y) / scale;
+            float winW = (float)m_gpu.GetSwapWidth() / scale;
+            float winH = (float)m_gpu.GetSwapHeight() / scale;
+            float mw = (m_modalDragTarget == 1) ? std::min(800.0f, winW - 48.0f) : std::min(560.0f, winW - 36.0f);
+            float mh = (m_modalDragTarget == 1) ? std::min(600.0f, winH - 48.0f) : std::min(486.0f, winH - 36.0f);
+            float baseX = (winW - mw) * 0.5f;
+            float baseY = (winH - mh) * 0.5f;
+            float minOffX = 12.0f - baseX, maxOffX = std::max(12.0f, winW - mw - 12.0f) - baseX;
+            float minOffY = 12.0f - baseY, maxOffY = std::max(12.0f, winH - mh - 12.0f) - baseY;
+            float rawOffX = m_modalDragStartOffX + dxDip;
+            float rawOffY = m_modalDragStartOffY + dyDip;
+            float clampedX = std::clamp(rawOffX, minOffX, maxOffX);
+            float clampedY = std::clamp(rawOffY, minOffY, maxOffY);
+            if (m_modalDragTarget == 1) { m_settingsOffX = clampedX; m_settingsOffY = clampedY; }
+            else { m_aboutOffX = clampedX; m_aboutOffY = clampedY; }
+            // If dragging beyond inner window margin, seamlessly move host window too!
+            if (!m_fullscreen && !IsZoomed(m_hwnd)) {
+                int overX = (int)std::lround((rawOffX - clampedX) * scale);
+                int overY = (int)std::lround((rawOffY - clampedY) * scale);
+                if (overX != 0 || overY != 0) {
+                    SetWindowPos(m_hwnd, nullptr, m_modalDragStartWin.left + overX, m_modalDragStartWin.top + overY,
+                                 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
+            UpdateFramePairAndRender(false);
+            return 0;
+        }
+        if (m_eqDragBand >= 0) {
+            SetEqBandFromY(m_eqDragBand, y);
+            return 0;
+        }
         if (m_easyDragging && !m_fullscreen && !IsZoomed(m_hwnd)) {
             POINT cur; GetCursorPos(&cur);
             int dx = cur.x - m_easyStartCursor.x, dy = cur.y - m_easyStartCursor.y;
@@ -4321,6 +5329,11 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         UpdateCursorAndHover(x, y);
         return 0;
     }
+    case WM_MOUSELEAVE:
+        m_mouseTracking = false;
+        m_hoverHit = HIT_NONE;
+        m_hoverTimeline = false;
+        return 0;
     case WM_LBUTTONDOWN: {
         float x = (float)GET_X_LPARAM(lp) / scale;
         float y = (float)GET_Y_LPARAM(lp) / scale;
@@ -4328,12 +5341,14 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         int id = HitTest(x, y);
         if (id != HIT_NONE) {
             HandleClick(id, x, y);
+        } else if (m_showRestartPrompt || m_showClosePrompt) {
+            return 0;
         } else if (m_showContextMenu) m_showContextMenu = false;
         else if (m_showUrlModal) m_showUrlModal = false;
         else if (m_showAbout) m_showAbout = false;
         else if (m_showSettings) m_showSettings = false;
-        else if (m_showOpenMenu || m_showPopover || m_showSubPopover || m_showPlaylist || m_showFavorites) {
-            m_showOpenMenu = false; m_showPopover = false; m_showSubPopover = false; m_showPlaylist = false; m_showFavorites = false;
+        else if (m_showOpenMenu || m_showPopover || m_showEqPopover || m_showSubPopover || m_showPlaylist || m_showFavorites) {
+            m_showOpenMenu = false; m_showPopover = false; m_showEqPopover = false; m_showSubPopover = false; m_showPlaylist = false; m_showFavorites = false;
         } else if (m_media.IsOpen()) {
             m_easyDragging = true; m_easyMoved = false;
             GetCursorPos(&m_easyStartCursor);
@@ -4346,9 +5361,10 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         float x = (float)GET_X_LPARAM(lp) / scale;
         float y = (float)GET_Y_LPARAM(lp) / scale;
         m_lastMouseMoveSec = now;
-        if (!m_showSettings && !m_showAbout && !m_showUrlModal) {
+        if (!m_showSettings && !m_showAbout && !m_showUrlModal && !m_showRestartPrompt && !m_showClosePrompt) {
             m_showOpenMenu = false;
             m_showPopover = false;
+            m_showEqPopover = false;
             m_showSubPopover = false;
             m_showContextMenu = true;
             m_ctxX = x;
@@ -4367,6 +5383,12 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         break;
     }
     case WM_LBUTTONUP: {
+        if (m_modalDragTarget != 0) {
+            m_modalDragTarget = 0; ReleaseCapture();
+        }
+        if (m_eqDragBand >= 0) {
+            m_eqDragBand = -1; ReleaseCapture(); ZPSettings::Save(m_settings);
+        }
         if (m_easyDragging) {
             m_easyDragging = false; ReleaseCapture();
             if (!m_easyMoved && m_media.IsOpen()) {
@@ -4437,7 +5459,19 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             if (PtInRectF(m_subPopClip, m_mouseDipX, m_mouseDipY)) m_subPopScroll -= wheelDelta * 48.0f;
             return 0;
         }
-        if (m_showAbout || m_showFavorites || m_showPlaylist || m_showPopover) {
+        if (m_showEqPopover) {
+            if (m_hoverHit >= HIT_EQ_BAND_BASE && m_hoverHit < HIT_EQ_BAND_BASE + 10) {
+                int b = m_hoverHit - HIT_EQ_BAND_BASE;
+                float step = (GET_WHEEL_DELTA_WPARAM(wp) > 0) ? 1.0f : -1.0f;
+                m_settings.eqBands[b] = std::clamp(m_settings.eqBands[b] + step, -12.0f, 12.0f);
+                m_settings.eqPreset = -1;
+                m_settings.eqEnabled = true;
+                m_media.SetEqualizer(m_settings.eqEnabled, m_settings.eqBands);
+                ZPSettings::Save(m_settings);
+            }
+            return 0;
+        }
+        if (m_showAbout || m_showFavorites || m_showPlaylist || m_showPopover || m_showRestartPrompt || m_showClosePrompt) {
             return 0;
         }
         int delta = GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 5 : -5;
@@ -4497,11 +5531,14 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         case 'F':
         case VK_F11:    ToggleFullscreen(); break;
         case VK_ESCAPE:
-            if (m_showContextMenu) m_showContextMenu = false;
+            if (m_showClosePrompt) m_showClosePrompt = false;
+            else if (m_showRestartPrompt) m_showRestartPrompt = false;
+            else if (m_showContextMenu) m_showContextMenu = false;
             else if (m_showUrlModal) m_showUrlModal = false;
             else if (m_showAbout) m_showAbout = false;
             else if (m_showSettings) m_showSettings = false;
             else if (m_showOpenMenu) m_showOpenMenu = false;
+            else if (m_showEqPopover) m_showEqPopover = false;
             else if (m_showSubPopover) m_showSubPopover = false;
             else if (m_showFavorites) m_showFavorites = false;
             else if (m_showPopover) m_showPopover = false;
@@ -4527,7 +5564,7 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case 'R':       if (ctrl && !m_media.IsLiveStream()) { m_speed = 1.0f; m_media.SetSpeed(1.0f); m_interpMgr.NotifySpeed(1.0f, now); ShowOsd(Tr(L"Speed: 1.00×", L"Vitesse : 1.00×")); } break;
         case 'T':       if (ctrl) ToggleOnTop(); break;
-        case 'P':       if (ctrl) { if (!m_showSettings && m_compactMode) ToggleCompactMode(true); m_showSettings = !m_showSettings; if (m_showSettings) SyncAssocCheckboxes(); m_showOpenMenu = false; m_showAbout = false; m_showFavorites = false; m_showPopover = false; } break;
+        case 'P':       if (ctrl) { if (!m_showSettings && m_compactMode) ToggleCompactMode(true); m_showSettings = !m_showSettings; if (m_showSettings) { m_settingsOffX = 0.0f; m_settingsOffY = 0.0f; SyncAssocCheckboxes(); TriggerModuleUpdateCheck(); } m_showOpenMenu = false; m_showAbout = false; m_showFavorites = false; m_showPopover = false; m_showEqPopover = false; } break;
         case 'B':       { if (!m_showFavorites && m_compactMode) ToggleCompactMode(true); m_showFavorites = !m_showFavorites; m_showOpenMenu = false; m_showPlaylist = false; m_showSettings = false; m_showAbout = false; } break;
         case 'C':       HandleClick(HIT_SUB_TOGGLE, 0, 0); break;
         case VK_F1:     HandleClick(HIT_SUB_DM, 0, 0); break;
@@ -4581,6 +5618,7 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_DESTROY:
+        RemoveTrayIcon();
         PostQuitMessage(0);
         return 0;
     }

@@ -539,7 +539,7 @@ bool MediaEngine::OpenWithFfmpeg(const std::wstring& path, ID3D11Device* d3dDevi
             ff.av_dict_set(&opts, "reconnect_delay_max", "3", 0);
             ff.av_dict_set(&opts, "rw_timeout", "10000000", 0);
             ff.av_dict_set(&opts, "timeout", "10000000", 0);
-            ff.av_dict_set(&opts, "user_agent", "Z-Player/1.0", 0);
+            ff.av_dict_set(&opts, "user_agent", "Z-Player/1.1", 0);
         }
         rc = ff.avformat_open_input(&fmt, urlUtf8.c_str(), nullptr, &opts);
         ff.av_dict_free(&opts);
@@ -601,7 +601,7 @@ bool MediaEngine::OpenWithFfmpeg(const std::wstring& path, ID3D11Device* d3dDevi
             ff.av_dict_set(&aopts, "reconnect_delay_max", "3", 0);
             ff.av_dict_set(&aopts, "rw_timeout", "10000000", 0);
             ff.av_dict_set(&aopts, "timeout", "10000000", 0);
-            ff.av_dict_set(&aopts, "user_agent", "Z-Player/1.0", 0);
+            ff.av_dict_set(&aopts, "user_agent", "Z-Player/1.1", 0);
             if (ff.avformat_open_input(&afmt, audU8.c_str(), nullptr, &aopts) >= 0 && afmt) {
                 ff.av_dict_free(&aopts);
                 if (ff.avformat_find_stream_info(afmt, nullptr) >= 0) {
@@ -1021,6 +1021,19 @@ void MediaEngine::SetSpeed(float speed) {
     double cur = ComputeMasterClockLocked();
     m_speed.store(speed);
     ResetClockLocked(cur);
+}
+
+void MediaEngine::SetEqualizer(bool enabled, const float bandsDb[10]) {
+    {
+        std::lock_guard<std::mutex> lock(m_eqMutex);
+        if (bandsDb) {
+            for (int i = 0; i < 10; ++i) {
+                m_eqGainsDb[i] = std::clamp(bandsDb[i], -12.0f, 12.0f);
+            }
+        }
+    }
+    m_eqEnabled.store(enabled, std::memory_order_release);
+    m_eqVersion.fetch_add(1, std::memory_order_release);
 }
 
 bool MediaEngine::PopNextVideoFrame(DecodedVideoFrame& outFrame) {
@@ -1729,10 +1742,63 @@ void MediaEngine::AudioLoop() {
     m_timeStretch.Configure((int)m_audRate, (int)m_audChannels);
     std::vector<float> stretched;
 
+    // 10-band ISO peaking biquad equalizer (Direct Form II Transposed, click-free live updates)
+    struct EqBiquad {
+        float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+        bool active = false;
+        float z1[8] = {};
+        float z2[8] = {};
+    };
+    static constexpr float kEqFreqs[10] = {
+        31.25f, 62.5f, 125.0f, 250.0f, 500.0f, 1000.0f, 2000.0f, 4000.0f, 8000.0f, 16000.0f
+    };
+    EqBiquad eqFilters[10];
+    uint32_t lastEqVer = 0xFFFFFFFFu;
+    UINT32 lastEqRate = 0;
+    auto resetEqState = [&]() {
+        for (auto& f : eqFilters) {
+            std::fill(std::begin(f.z1), std::end(f.z1), 0.0f);
+            std::fill(std::begin(f.z2), std::end(f.z2), 0.0f);
+        }
+    };
+    auto updateEqCoeffs = [&](UINT32 sr) {
+        float gains[10] = {};
+        {
+            std::lock_guard<std::mutex> lock(m_eqMutex);
+            for (int i = 0; i < 10; ++i) gains[i] = m_eqGainsDb[i];
+        }
+        const double fs = (double)std::max<UINT32>(8000, sr);
+        constexpr double kPi = 3.14159265358979323846;
+        constexpr double kQ = 1.41421356237;
+        for (int b = 0; b < 10; ++b) {
+            double db = (double)gains[b];
+            if (std::fabs(db) < 0.05) {
+                eqFilters[b].b0 = 1.0f; eqFilters[b].b1 = 0.0f; eqFilters[b].b2 = 0.0f;
+                eqFilters[b].a1 = 0.0f; eqFilters[b].a2 = 0.0f;
+                eqFilters[b].active = false;
+                continue;
+            }
+            double fc = std::min((double)kEqFreqs[b], fs * 0.44);
+            double A = std::pow(10.0, db / 40.0);
+            double w0 = 2.0 * kPi * fc / fs;
+            double cw = std::cos(w0);
+            double sw = std::sin(w0);
+            double alpha = sw / (2.0 * kQ);
+            double a0 = 1.0 + alpha / A;
+            eqFilters[b].b0 = (float)((1.0 + alpha * A) / a0);
+            eqFilters[b].b1 = (float)((-2.0 * cw) / a0);
+            eqFilters[b].b2 = (float)((1.0 - alpha * A) / a0);
+            eqFilters[b].a1 = (float)((-2.0 * cw) / a0);
+            eqFilters[b].a2 = (float)((1.0 - alpha / A) / a0);
+            eqFilters[b].active = true;
+        }
+    };
+
     while (!m_stopReq.load()) {
         // Never Stop()/Reset() WASAPI on seek; just flush the WSOLA stretcher so audio keeps flowing continuously!
         if (m_audFlushStretchReq.exchange(false)) {
             m_timeStretch.Reset();
+            resetEqState();
         }
         if (!m_playing.load()) {
             if (started) { m_audClient->Stop(); started = false; }
@@ -1819,7 +1885,33 @@ void MediaEngine::AudioLoop() {
             }
         }
         size_t gotSamples = gotFrames * ch;
-        for (size_t i = 0; i < gotSamples; ++i) outF[i] = stretched[i] * vol;
+        if (gotFrames > 0 && m_eqEnabled.load(std::memory_order_acquire)) {
+            uint32_t curEqVer = m_eqVersion.load(std::memory_order_acquire);
+            if (curEqVer != lastEqVer || m_audRate != lastEqRate) {
+                updateEqCoeffs(m_audRate);
+                lastEqVer = curEqVer;
+                lastEqRate = m_audRate;
+            }
+            UINT32 procCh = std::min<UINT32>(ch, 8);
+            for (int b = 0; b < 10; ++b) {
+                auto& f = eqFilters[b];
+                if (!f.active) continue;
+                const float b0 = f.b0, b1 = f.b1, b2 = f.b2, a1 = f.a1, a2 = f.a2;
+                for (size_t fr = 0; fr < gotFrames; ++fr) {
+                    float* framePtr = stretched.data() + fr * ch;
+                    for (UINT32 c = 0; c < procCh; ++c) {
+                        float x = framePtr[c];
+                        float y = b0 * x + f.z1[c];
+                        f.z1[c] = b1 * x - a1 * y + f.z2[c];
+                        f.z2[c] = b2 * x - a2 * y;
+                        framePtr[c] = y;
+                    }
+                }
+            }
+        }
+        for (size_t i = 0; i < gotSamples; ++i) {
+            outF[i] = std::clamp(stretched[i] * vol, -1.0f, 1.0f);
+        }
         for (size_t i = gotSamples; i < needed; ++i) outF[i] = 0.0f;
 
         if (!m_hasVideo && gotFrames > 0) {
